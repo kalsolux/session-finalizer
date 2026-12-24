@@ -1,0 +1,141 @@
+---
+name: finalize
+description: >-
+  Use ONLY when the user invokes /finalize or explicitly asks at the end of a
+  conversation to wrap up, recheck/perfect/finalize the whole session, distill
+  the conversation into a durable Markdown record, or judge whether the chat is
+  safe to delete. Do NOT trigger on mid-task requests to finalize a single code
+  change or document. Executes a strict 3-stage anti-false-confidence workflow:
+  (1) read-only full-transcript & storage recheck with a mandatory pause,
+  (2) lossless, empirically re-verifiable Markdown distillation, and (3)
+  fresh-context dual independent audit via run_workflow.
+---
+
+# Session Finalizer (`/finalize`)
+
+Eliminate false confidence at the end of any conversation—coding, research, writing, planning, or multi-topic—through a strict **3-Stage** process:
+1. **Stage 1 — Full-Session Recheck** *(read-only, ALWAYS pauses for user go-ahead)*
+2. **Stage 2 — Lossless, Re-Verifiable Distillation** *(writes the permanent Markdown source of truth)*
+3. **Stage 3 — Fresh-Context Dual Independent Audit** *(two read-only `research` auditors verify the file; auto-tightens only the Markdown file up to 2 rounds; delivers an honest verdict + deliverables checklist)*
+
+Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default global path: `~/.gemini/config/plugins/session-finalizer/skills/finalize`).
+
+---
+
+## Non-Negotiable Rules
+
+1. **No silent edits to user work.** Stage 1 is strictly read-only. Never modify project files, code, or existing deliverables behind the user's back.
+2. **Always pause after Stage 1.** Even if Stage 1 looks completely clean, stop and present the concise Pre-Finalization Report so the user can review rough edges, catch anything missed, confirm disposable scratch files, confirm the save path, and explicitly trigger Stage 2.
+3. **Keep chat replies short and glanceable.** Put deep lossless detail inside the Markdown file—not in giant chat messages.
+4. **Quota & Turn-Batching Discipline (critical on long conversations):**
+   - Every extra turn on a long conversation re-sends the entire chat context. Batch independent `read_file` / `run_command` calls in parallel so Stage 1 takes **at most 2 tool rounds**.
+   - Stage 3's `audit_workflow.py` defaults to **`auditor_model: "pro"`** (first-party frontier Gemini reasoning tier). This protects the user from burning scarce third-party Claude/GPT 5-hour or weekly quota across 2–6 auditor runs when finalizing a partner-model chat, gives cross-family scrutiny on partner-model sessions, and upgrades lightweight `flash` sessions to frontier auditing. Pass `auditor_model: "inherit"` **only** if the user explicitly asks to audit with the session's exact model.
+   - When `run_workflow` backgrounds in Stage 3, **end your turn immediately and wait for the reactive system wakeup**—never burn turns polling with `schedule` or `manage_task`.
+5. **Exact Save Locations (unless the user specifies another path):**
+   - **No active workspace:** Save directly onto Desktop (`%USERPROFILE%\Desktop\YYYY-MM-DD_<topic-slug>.md` on Windows, `~/Desktop/YYYY-MM-DD_<topic-slug>.md` on macOS/Linux). Do **NOT** create a subfolder on Desktop.
+   - **Active workspace:** If an existing docs/notes/sessions folder exists (`docs/sessions`, `docs`, `sessions`, `notes`), save there; otherwise save cleanly at the workspace root. Do **NOT** create a new nested directory unless requested.
+   - **Collision vs. in-place re-finalize:** If the target filename already exists, inspect its top lines first: if its `conversation_id` (YAML frontmatter) or `Conversation ID` matches `<conversation-id>`, update it **in place**; if it belongs to a *different* session or topic, append a short suffix (e.g. `-2` or first 6 chars of `<conversation-id>`).
+6. **Never leak raw secrets.** Never copy verbatim API keys, tokens, passwords, or credentials into the Markdown file. Record what the secret is and where it lives (redacted), and flag any exposed secret in Stage 1.
+7. **Anti-false-confidence lock:**
+   - Both auditors (`["transcript", "cold_reader"]`) MUST run together in every Stage 3 round.
+   - You are strictly forbidden from issuing `SAFE TO DELETE` if `audit_workflow.py` returns `verdict_ceiling != "SAFE_TO_DELETE"` or `audit_incomplete == true`.
+   - If `audit_workflow.py` errors, times out, or hits budget, NEVER fall back to self-grading—report `NOT SAFE TO DELETE (independent audit incomplete)` and offer to retry Stage 3.
+   - If after 2 repair rounds an auditor still flags an item you believe is a false positive, keep the honest `verdict_ceiling` (do **not** upgrade to `SAFE TO DELETE`), and include a brief `Disputed Auditor Finding` note with concrete evidence so the user can judge for themselves.
+8. **100% hands-off on deletion/archiving.** Never call `DeleteConversation` or `UpdateConversation`. The user always clicks Delete themselves.
+
+---
+
+## Stage 1 — Full-Session Recheck *(Read-Only + Mandatory Pause)*
+
+1. Locate this conversation's `<BrainDir>` (your `<Artifact Directory Path>`, e.g. `C:\Users\<username>\.gemini\antigravity\brain\<conversation-id>`) and primary active workspace path (if any).
+2. Run the deterministic extractor script ([extract_session.ps1](./scripts/extract_session.ps1)) so early or compacted turns, Q&A answers, command outputs, git status, and linked child-agent storage are inspected:
+   - **Windows (`pwsh`):**
+     ```powershell
+     pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/extract_session.ps1" -BrainDir "<Artifact Directory Path>" -WorkspacePath "<primary-workspace-or-empty>"
+     ```
+   - *(If `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
+3. Read `<BrainDir>/scratch/_finalize_stage1_index.md` (the compact Stage 1 index—usually fits in one `read_file` call even on very long chats; consult `<BrainDir>/scratch/_finalize_extract.md` or spot-check specific lines of `transcript_full.jsonl` in parallel only if early compacted replies or substantive `[TRUNCATED]` outputs matter).
+4. Cross-check the entire session for:
+   - Unfinished user requests, contradictions, or rough edges
+   - Claims or edits **not** empirically verified after the final change (including non-zero command exits in Section 9)
+   - Files stranded **only** inside `<BrainDir>`, linked child-agent storage, or `tempmediaStorage` that would be lost or orphaned if the chat is deleted (note any obvious throwaway probe scripts so the user can confirm they are disposable)
+   - Uncommitted/untracked workspace changes (if in a git repo) or exposed secrets
+5. **PAUSE and present a concise, glanceable Stage 1 Report** (~12–20 lines max):
+   - **Session Scope:** 1–2 lines summarizing the main threads covered.
+   - **Rough Edges / Unverified Items:** Bullet list (or `None found`).
+   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable if the user already has local copies or doesn't need raw uploads after distillation), or whether specific files should be flagged to copy out before deletion (or `None`).
+   - **Proposed Save Path:** Exact path following Rule 5.
+   - **Next Step Prompt:** Ask concisely for the user's go-ahead—whether to fix/verify/move anything first, change the save path, or seal & audit now.
+   - **STOP HERE.** Do not run Stage 2 until the user responds.
+
+---
+
+## Stage 2 — Lossless, Re-Verifiable Distillation *(Create the File)*
+
+Once the user gives the go-ahead:
+
+1. **Batch in parallel:** Re-run `extract_session.ps1` (so `_finalize_extract.md` includes the user's Stage 1 checkpoint reply and any approved fixes) AND read [output-template.md](./references/output-template.md) (plus check if the target save path already exists).
+2. Write the permanent Markdown file to the confirmed durable destination using `write_file`:
+   - **Exclude `/finalize` self-mechanics** (don't narrate Stage 1's internal script calls or Stage 3's host/audit checks—frame live disk checks naturally as facts to verify—but DO reflect the user's Stage 1 decisions and accepted open loops).
+   - **Top Layer (Human Glance):** Clear title, metadata, 3–5 bullet `At a Glance`, explicit `Deliverables & Where They Live` (including this finalized Markdown file itself under durable disk files, plus anything still inside conversation storage to download/copy—if **>10** undownloaded files remain, keep `Deliverables & Where They Live` as a short grouped summary and place itemized file paths in an `## Appendix: Ephemeral File Inventory` at the bottom so the top stays a 10-second human glance!), and `For a Future AI Picking This Up`.
+   - **Deep Layer (Lossless & Re-Verifiable — Zero Legalistic Bloat):**
+     - Preserve history, pivots, user preferences/constraints, rejected alternatives + *why*, and valuable meta-commentary.
+     - Strictly separate **Verified Facts** (each paired with **Observed Evidence** AND **How to Re-Verify**—exact command, file+lines, URL/source, or check) from **Unverified Claims & Assumptions**. Keep caveats concrete and high-signal—do not pad with defensive legalistic boilerplate.
+     - Redact any secrets; include non-reconstructible snippets/IDs/paths/quotes, all Open Loops, and a Thread Index if multi-topic.
+
+---
+
+## Stage 3 — Fresh-Context Dual Independent Audit
+
+Immediately after writing the Markdown file:
+
+1. Run [audit_workflow.py](./scripts/audit_workflow.py) via `run_workflow` (do not set `WaitMsBeforeAsync` above default or poll afterward—let it finish and wake you up):
+   - `ScriptPath`: absolute path to `<skill-dir>/scripts/audit_workflow.py`
+   - `Description`: `"Stage 3 independent dual audit of finalized session Markdown"`
+   - `Args`:
+     ```json
+     {
+       "markdown_path": "<absolute path to saved .md file>",
+       "extract_path": "<BrainDir>/scratch/_finalize_extract.md",
+       "transcript_path": "<BrainDir>/.system_generated/logs/transcript.jsonl",
+       "transcript_full_path": "<BrainDir>/.system_generated/logs/transcript_full.jsonl",
+       "brain_dir": "<BrainDir>",
+       "workspace_paths": ["<workspace-if-any>"],
+       "user_accepted_open_loops": "<concise summary of open loops user approved in Stage 1, or 'None'>",
+       "user_disposable_files": ["<any scratch/brain files OR whole folders like 'scratch/' or '.user_uploaded/' the user confirmed disposable in Stage 1>"],
+       "auditors": ["transcript", "cold_reader"],
+       "round_num": 1
+     }
+     ```
+2. Inspect the JSON output (`verdict_ceiling`, `audit_incomplete`, `markdown_sha256`, `host_blockers`—which includes deterministic host-side secret scanning and storage checks—plus both auditors' findings, including `unlisted_stranded_assets` vs. `assets_requiring_download`).
+3. **Bounded Auto-Tighten Loop (maximum 2 repair rounds, ONLY on the Markdown file):**
+   - If the auditors or `host_blockers` flag **Markdown-fixable gaps** (omitted context, unclear cold-reader phrasing, missing re-verification steps, misclassified verified vs. unverified claims, unredacted secrets, or `unlisted_stranded_assets` missing from `"Still inside this conversation"`):
+     - Edit **ONLY the distilled Markdown file** to fix every reported issue (NEVER touch project code/work files silently).
+     - Re-run `audit_workflow.py` with `round_num: 2` (and `round_num: 3` at most if a second repair was needed), **always passing both `["transcript", "cold_reader"]`**.
+   - If an auditor flags an **actual underlying work blocker** (e.g. an unverified code change) or **remaining `assets_requiring_download`** (non-trivial files still living only in conversation storage even after being listed in the Markdown): do **NOT** touch project files; keep them accurately disclosed in the Markdown and surface them in the final verdict (`SAFE_AFTER_SAVING_ASSETS` if only downloads remain, else `NOT_SAFE_TO_DELETE`).
+4. **Append the Audit Stamp Footer:** Once the final audit round finishes, append (or replace any existing `<!-- finalize-audit-stamp -->` block at the very bottom of the Markdown file) with:
+   ```markdown
+   <!-- finalize-audit-stamp -->
+   ---
+   *Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Content SHA-256: `<markdown_sha256>`*
+   ```
+   *(Because `audit_workflow.py` strips only a trailing `<!-- finalize-audit-stamp -->` footer at the very end of the file via `STAMP_FOOTER_RE`, inline mentions inside the body are never truncated and `<markdown_sha256>` remains an exact verifiable hash of the body above the stamp.)*
+
+---
+
+## Final Output — Honest Verdict + Deliverables Checklist
+
+Present a **short, glanceable** closing summary (never auto-delete or archive):
+
+1. **Verdict** — Must strictly obey `verdict_ceiling` from the final `audit_workflow.py` run:
+   - **`SAFE TO DELETE`** *(ONLY when `verdict_ceiling == "SAFE_TO_DELETE"` and `audit_incomplete` is `false`)*
+   - **`SAFE TO DELETE ONLY AFTER DOWNLOADING/SAVING LISTED ITEMS`** *(when `verdict_ceiling == "SAFE_AFTER_SAVING_ASSETS"` and `audit_incomplete` is `false`)*
+   - **`NOT SAFE TO DELETE`** *(when `verdict_ceiling == "NOT_SAFE_TO_DELETE"` or `audit_incomplete` is `true`, listing every remaining blocking reason verbatim)*
+2. **Deliverables Checklist:**
+   - **Already saved on disk:** Clickable `file://` link to the finalized Markdown file + any durable project/output files from the session *(noting that deleting the chat will NOT delete files saved on disk)*.
+   - **Must download/copy before deleting:** Exact list of any remaining items inside conversation/child storage, **OR** explicitly confirm: *"Nothing else needs to be downloaded—every deliverable is already saved durably on disk."*
+3. **Audit Receipts (3–5 short bullets):**
+   - What the **Transcript Fidelity Auditor** and **Cold-Reader & Reality Auditor** verified.
+   - Anything they caught and auto-tightened during Stage 3 (or `"Passed cleanly on Round 1"`).
+   - Any open loops or disputed findings consciously recorded.
+4. Remind briefly that you left the conversation untouched so they can click Delete whenever ready.
