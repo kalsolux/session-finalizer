@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Zero-dependency regression test suite for session-finalizer's manifest, bundle
   layout, and extract_session.ps1 behavior. Run with:
@@ -46,27 +46,31 @@ try {
         "$tmpParent\.tempmediaStorage", `
         "$tmpParent\.user_uploaded", `
         "$tmpParent\scratch", `
+        "$tmpRoot\tempmediaStorage", `
         "$tmpPeer\.system_generated\logs", `
         "$tmpChild\.system_generated\logs", `
         "$tmpAuditor\.system_generated\logs", `
         "$tmpAuditor\.tempmediaStorage" | Out-Null
 
     Set-Content -Path "$tmpParent\.tempmediaStorage\should_skip.png" -Value "cache"
+    Set-Content -Path "$tmpRoot\tempmediaStorage\My Shot (1).png" -Value "spaced"
     Set-Content -Path "$tmpParent\.user_uploaded\keep.pdf" -Value "pdf"
     1..15 | ForEach-Object { Set-Content -Path "$tmpParent\.user_uploaded\img_$_.png" -Value "img$_" }
 
     Set-Content -Path "$tmpPeer\.system_generated\logs\transcript.jsonl" -Value (@{content="@[Quote] peer chat"} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpChild\.system_generated\logs\transcript.jsonl" -Value (@{content="Generate image"} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpChild\generated.png" -Value "png"
-    Set-Content -Path "$tmpAuditor\.system_generated\logs\transcript.jsonl" -Value (@{content="You are an independent, skeptical **Transcript Fidelity & Omission Auditor** (Round 1)."} | ConvertTo-Json -Compress)
+    Set-Content -Path "$tmpAuditor\.system_generated\logs\transcript.jsonl" -Value (@{content="You are an independent, skeptical **Transcript Fidelity & Omission Auditor**."} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpAuditor\.tempmediaStorage\auditor_cache.png" -Value "cache"
 
+    $longSysTail = ("Z" * 1400) + " TAIL_END_MARKER_130"
     $tLines = @(
         # Step 0: User turn referencing peer side question + tempmediaStorage edge cases + prose spoof attempt for task-open-5
-        (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:00Z";content="<USER_REQUEST>@[Side question (conversation bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb): Side] check tempmediaStorage\n and .tempmediaStorage/nope.png and tempmediaStorage/valid_pic.png and note task-open-5 finished in prose</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 1: Planner launching read_file, passing cmd, truncated failing cmd, background cmd, schedule timer, open bg task, sync workflow mentioning "background"
+        (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:00Z";content="<USER_REQUEST>@[Side question (conversation bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb): Side] check tempmediaStorage\n and .tempmediaStorage/nope.png and tempmediaStorage/valid_pic.png and tempmediaStorage/My Shot (1).png and note task-open-5 finished in prose</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 1: Planner launching read_file, 4 commands (one fails out of order ahead of read_file), schedule timer, workflows, manage_task
         (@{step_index=1;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-25T00:00:01Z";model="test";content="Running tools";tool_calls=@(
             @{name="read_file";args=@{Path="foo.txt"}},
+            @{name="run_command";args=@{CommandLine="boom.exe";toolSummary="Out-of-order boom cmd"}},
             @{name="run_command";args=@{CommandLine="echo ok";toolSummary="Pass cmd"}},
             @{name="run_command";args=@{CommandLine="bad.exe";toolSummary="Truncated fail cmd"}},
             @{name="run_command";args=@{CommandLine="bg_fail.exe";toolSummary="Bg fail cmd"}},
@@ -75,24 +79,40 @@ try {
             @{name="run_workflow";args=@{Description="Sync workflow"}},
             @{name="manage_task";args=@{Action="status";TaskId="task-timer-9"}}
         )} | ConvertTo-Json -Compress -Depth 6),
-        # Step 2 (out-of-order): exit_code=9 arrives first and pairs against read_file slot
+        # Step 2 (out-of-order): exit_code=9 arrives BEFORE read_file and smart-matches run_command
         (@{step_index=2;source="MODEL";type="GENERIC";status="DONE";exit_code=9;created_at="2026-12-25T00:00:02Z";content="Command exited with code 9.`nCommand output:`nout_of_order_boom"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 3: passing command
-        (@{step_index=3;source="MODEL";type="GENERIC";status="DONE";exit_code=0;created_at="2026-12-25T00:00:03Z";content="Command exited with code 0.`nCommand output:`nPASSING_TAIL_MARKER_XYZ"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 4: truncated non-zero command (no "Command exited with code" text, only JSON exit_code: 2)
-        (@{step_index=4;source="MODEL";type="GENERIC";status="DONE";exit_code=2;created_at="2026-12-25T00:00:04Z";content="truncated output without exit text"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 5: background command that later fails
-        (@{step_index=5;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:05Z";content="Tool is running as a background task with task id: task-bgfail-1"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 6: schedule timer that later completes via manage_task
-        (@{step_index=6;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:06Z";content="Timer scheduled with task id: task-timer-9"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 7: still-running workflow (should NOT be cleared by user prose in Step 0)
-        (@{step_index=7;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:07Z";content="Tool is running as a background task with task id: task-open-5"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 8: synchronous workflow mentioning word "background" (should stay completed)
-        (@{step_index=8;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:08Z";content="Workflow completed. Mentioned background in result. conversationId: cccccccc-cccc-cccc-cccc-cccccccccccc"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 9: manage_task status DONE for timer
-        (@{step_index=9;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:09Z";content="task-timer-9 status: DONE"} | ConvertTo-Json -Compress -Depth 6),
-        # Step 10: SYSTEM_MESSAGE reporting bg command failure + browser facts + internal auditor reference
-        (@{step_index=10;source="SYSTEM";type="SYSTEM_MESSAGE";status="DONE";created_at="2026-12-25T00:00:10Z";content="Task id `"task-bgfail-1`" finished with result: Command exited with code 1. BROWSER_HOST_FACTS_TEST. [agent:research] Transcript Fidelity Auditor (R1): done (dddddddd-dddd-dddd-dddd-dddddddddddd)"} | ConvertTo-Json -Compress -Depth 6)
+        # Step 3: read_file completes after boom cmd
+        (@{step_index=3;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:02Z";content="Showing lines 1-3 of 3`nhello world"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 4: passing command
+        (@{step_index=4;source="MODEL";type="GENERIC";status="DONE";exit_code=0;created_at="2026-12-25T00:00:03Z";content="Command exited with code 0.`nCommand output:`nPASSING_TAIL_MARKER_XYZ"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 5: truncated non-zero command (no "Command exited with code" text, only JSON exit_code: 2)
+        (@{step_index=5;source="MODEL";type="GENERIC";status="DONE";exit_code=2;created_at="2026-12-25T00:00:04Z";content="truncated output without exit text"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 6: background command that later fails
+        (@{step_index=6;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:05Z";content="Tool is running as a background task with task id: task-bgfail-1"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 7: schedule timer that later completes via manage_task
+        (@{step_index=7;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:06Z";content="Timer scheduled with task id: task-timer-9"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 8: still-running workflow (should NOT be cleared by user prose in Step 0)
+        (@{step_index=8;source="MODEL";type="GENERIC";status="RUNNING";created_at="2026-12-25T00:00:07Z";content="Tool is running as a background task with task id: task-open-5"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 9: synchronous workflow mentioning word "background" (should stay completed)
+        (@{step_index=9;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:08Z";content="Workflow completed. Mentioned background in result. conversationId: cccccccc-cccc-cccc-cccc-cccccccccccc"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 10: manage_task status DONE for timer
+        (@{step_index=10;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:09Z";content="task-timer-9 status: DONE"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 11: SYSTEM_MESSAGE reporting bg command failure + long clipped payload + internal auditor reference
+        (@{step_index=11;source="SYSTEM";type="SYSTEM_MESSAGE";status="DONE";created_at="2026-12-25T00:00:10Z";content="Task id `"task-bgfail-1`" finished with result: Command exited with code 1. BROWSER_HOST_FACTS_TEST. [agent:research] Transcript Fidelity Auditor (R1): done (dddddddd-dddd-dddd-dddd-dddddddddddd). $longSysTail"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 12: Parallel run_command + edit_file + mcp_* call where edit_file FAILS out-of-order ahead of run_command
+        (@{step_index=12;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-25T00:00:11Z";model="test";content="Editing and querying";tool_calls=@(
+            @{name="run_command";args=@{CommandLine="echo parallel_ok";toolSummary="Parallel ok cmd"}},
+            @{name="edit_file";args=@{Path="C:\proj\app.py"}},
+            @{name="mcp_demo_query";args=@{table="users";api_key="super_secret_should_redact"}}
+        )} | ConvertTo-Json -Compress -Depth 6),
+        # Step 13: edit_file failure arrives FIRST (before run_command!)
+        (@{step_index=13;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:12Z";content="Target not found in C:\proj\app.py"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 14: run_command success arrives SECOND
+        (@{step_index=14;source="MODEL";type="GENERIC";status="DONE";exit_code=0;created_at="2026-12-25T00:00:13Z";content="Command exited with code 0.`nCommand output:`nparallel_ok"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 15: mcp_demo_query output
+        (@{step_index=15;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:14Z";content="rows=3"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 16: orphaned unmatched non-zero exit code (no pending tool slot) — tests UNMATCHED_NONZERO_COMMAND safety net
+        (@{step_index=16;source="MODEL";type="GENERIC";status="DONE";exit_code=7;created_at="2026-12-25T00:00:15Z";content="Orphaned boom"} | ConvertTo-Json -Compress -Depth 6)
     )
     Set-Content -Path "$tmpParent\.system_generated\logs\transcript.jsonl" -Value $tLines -Encoding UTF8
 
@@ -105,21 +125,26 @@ try {
     $sec2 = ($fullMd -split "## 3\. All User Turns")[0]
     $sec9 = ($fullMd -split "## 9\. Errors, Non-Zero Commands & Non-DONE Steps")[1]
 
+    Assert-True ($fullMd -match "Transcript Snapshot:\*\* 17 lines") "Transcript Snapshot header missing or wrong count"
+    Assert-True ($summary.transcriptLines -eq 17) "Summary transcriptLines mismatch: $($summary.transcriptLines)"
     Assert-True ($sec2 -notmatch "should_skip\.png") ".tempmediaStorage leaked into Section 2"
-    Assert-True ($summary.tempMediaReferences -eq 1 -and $sec2 -match "valid_pic\.png" -and $sec2 -notmatch "nope\.png") "tempMediaReferences filter failed"
+    Assert-True ($summary.tempMediaReferences -eq 2 -and $sec2 -match "valid_pic\.png" -and $sec2 -match "My Shot \(1\)\.png" -and $sec2 -notmatch "nope\.png") "tempMediaReferences filter failed"
     Assert-True ($summary.linkedPeerSideQuestions -eq 1) "Expected 1 peer side question, got $($summary.linkedPeerSideQuestions)"
     Assert-True ($summary.linkedChildConversations -eq 1) "Expected 1 real subagent child (skipping auditor & peer), got $($summary.linkedChildConversations)"
-    Assert-True ($sec9 -match "UNMATCHED_NONZERO_COMMAND, status: \*\*EXIT_9\*\*") "Out-of-order exit_code:9 missed"
+    Assert-True ($sec9 -match "RUN_COMMAND_NONZERO, status: \*\*EXIT_9\*\*") "Out-of-order exit_code:9 missed"
+    Assert-True ($sec9 -match "UNMATCHED_NONZERO_COMMAND, status: \*\*EXIT_7\*\*") "Orphaned UNMATCHED_NONZERO_COMMAND exit_code:7 missed"
     Assert-True ($sec9 -match "RUN_COMMAND_NONZERO, status: \*\*EXIT_2\*\*") "Truncated JSON exit_code:2 missed"
+    Assert-True ($sec9 -match "EDIT_FILE_ISSUE.*app\.py" -and $fullMd -match "edit_file, CHECK_ERROR") "Out-of-order parallel edit_file failure was swallowed"
     Assert-True ($sec9 -match "BACKGROUND_COMMAND_FAILED" -and $fullMd -match "backgrounded, FAILED later") "Background command failure not preserved"
     Assert-True ($sec9 -notmatch "task-timer-9") "Resolved schedule timer task-timer-9 still listed in Section 9"
     Assert-True ($sec9 -match "task-open-5") "Prose spoof falsely cleared still-running task-open-5"
     Assert-True ($fullMd -match "run_workflow, completed\): Sync workflow") "Sync workflow mentioning 'background' mislabeled"
-    Assert-True ($fullMd -match "BROWSER_HOST_FACTS_TEST") "SYSTEM_MESSAGE not captured in Section 8"
+    Assert-True ($fullMd -match "BROWSER_HOST_FACTS_TEST" -and $fullMd -match "\[excerpted \d+ chars; check line 12 of transcript_full\.jsonl\]" -and $fullMd -match "TAIL_END_MARKER_130") "Clipped SYSTEM_MESSAGE missing excerpted line ref or tail"
+    Assert-True ($fullMd -match "mcp_demo_query" -and $fullMd -match '\[REDACTED\]' -and $fullMd -notmatch "super_secret_should_redact") "MCP arg preview missing or secret not redacted"
     Assert-True ($s1Md -match "Uploaded images/screenshots:\*\* 15 file") "Stage 1 image batching missing"
     Assert-True ($s1Md -notmatch "PASSING_TAIL_MARKER_XYZ" -and $fullMd -match "PASSING_TAIL_MARKER_XYZ") "Stage 1 vs full passing output tail mismatch"
 
-    Write-Output "PASS [2/2]: all 13 synthetic extract_session.ps1 regression assertions passed!"
+    Write-Output "PASS [2/2]: all 18 synthetic extract_session.ps1 regression assertions passed!"
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpRoot

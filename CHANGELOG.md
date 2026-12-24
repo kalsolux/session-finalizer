@@ -2,12 +2,27 @@
 
 All notable changes to **`session-finalizer`** (`/finalize`) are documented in this file.
 
+## [0.3.0] - 2026-12-25
+*Anti-autopilot trust audit & blind-spot hardening.*
+
+### Added
+- **Qualified verdict display & host-computed handoff caveats (`audit_workflow.py`, `SKILL.md`):** Preserves the canonical 3-state `verdict_ceiling`, while deterministically parsing `## Open Loops` and `## Unverified Claims` (plus dirty git file count and auditor `minor_suggestions`) to emit `verdict_display: "SAFE TO DELETE (OPEN ITEMS RECORDED)"` + a concise `caveats_summary` whenever open/unverified items live inside the handoff.
+- **Cross-auditor verification of `user_disposable_files` (`audit_workflow.py`):** Passed `user_disposable_files` into the Transcript Fidelity Auditor (`unapproved_disposables` hard blocker) so disposables must match the user's actual Stage 1 approval; rejected overly broad root paths (`.`, `brain_dir`, or parents) deterministically on the host.
+- **Smart balanced asset protection (`audit_workflow.py`):** Auto-ignores obviously useless junk (0-byte files, OS/Python cache files, `.tmp`/`.bak`/`.log` in `scratch/`), auto-clears brain/upload files whose SHA-256 matches an existing durable file on disk (`verified_durable_copies`), keeps LLM non-triviality judgment for `scratch/` probe scripts, and enforces a deterministic `SAFE_AFTER_SAVING_ASSETS` floor for unapproved, uncopied non-scratch artifacts, `.user_uploaded/` attachments, linked subagent deliverables, and `tempmediaStorage` files.
+- **Extract freshness check (`audit_workflow.py`, `extract_session.ps1`):** Emits `Transcript Snapshot` metadata in `_finalize_extract.md` and deterministically blocks Stage 3 if new user replies, non-handoff file edits, shell commands, or subagents ran after extraction (while permitting expected Stage 2/3 Markdown & audit activity).
+- **Depth-2 grandchild subagent traversal, `git diff --stat`, and 4 new secret families (`audit_workflow.py`):** Discovers grandchild subagent deliverables, passes `git diff --stat` / `--cached --stat` to Cold-Reader, blocks saving the Markdown anywhere inside `brain_dir.parent`, and adds deterministic secret detection for DB URLs with passwords, `Authorization: Bearer` tokens, HuggingFace/npm/PyPI/SendGrid tokens, and inline `.env` password/secret assignments.
+
+### Fixed
+- **Clipped tool/system output blind spots (`extract_session.ps1`):** Replaced bare `" ..."` clipping on `SYSTEM_MESSAGE` (bumped to 1,200 chars), `run_command` (700 chars), `search_web` (600 chars), `invoke_subagent`/`run_workflow`/`schedule` (600 chars), and `mcp_*` events (500 chars + redacted arg previews) with explicit `[excerpted N chars; check line L of transcript_full.jsonl]` pointers so the Transcript Auditor knows when to spot-check `transcript_full.jsonl`.
+- **Out-of-order parallel `edit_file`/`write_file` failure capture (`extract_session.ps1`):** Replaced blind FIFO queue matching with signature-aware slot matching (`Take-MatchingToolSlot`) plus an `UNMATCHED_FILE_EDIT_ISSUE` safety net so a fast `edit_file` failure arriving ahead of a sibling `run_command` can never vanish.
+- **OneDrive Known Folder Move Desktop & path/media edge cases (`extract_session.ps1`, `audit_workflow.py`):** Resolved Desktop via `[Environment]::GetFolderPath('Desktop')` and the Windows `User Shell Folders` registry before falling back safely inside Windows sandboxes; added semicolon-separated multi-root `-WorkspacePath` support; expanded `extract_and_check_referenced_paths` to validate workspace-root files inside Deliverables and paths with spaces/parentheses; added disk-backed `tempmediaStorage` detection for spaced/unicode/nested filenames; removed `(Round N)` leniency framing from auditor prompt bodies; added `repository` URL to `plugin.json` and end-to-end `dry_run` regression tests for directory-prefix disposables + SHA-256 dedup.
+
 ## [0.2.5] - 2026-12-25
 ### Added
 - **Permanent regression test suite (`tests/`):**
-  - `tests/test_extract.ps1` — Zero-dependency PowerShell 7 test runner validating `plugin.json`, bundle layout, and 11 synthetic `extract_session.ps1` scenarios.
-  - `tests/test_audit_workflow.py` — Host Python / `run_workflow` test runner validating AST syntax, `STAMP_FOOTER_RE`, all 8 `SECRET_PATTERNS`, `.tempmediaStorage` & internal auditor exclusion, `@[Side question]` peer separation, image batching, durable-path prioritization, directory-prefix disposables + SHA-256 dedup, and all 6 `compute_verdict_summary` verdict-ceiling cases.
-- **Plugin icon & repo hygiene:** Added high-contrast transparent `assets/logo.svg` (wired via `plugin.json`), `.gitignore`, and `CHANGELOG.md`; initialized local Git repository on `main`.
+  - `tests/test_extract.ps1` — Zero-dependency PowerShell 7 test runner validating `plugin.json`, bundle layout, and 13 synthetic `extract_session.ps1` assertions.
+  - `tests/test_audit_workflow.py` — Host Python / `run_workflow` test runner validating AST syntax, `STAMP_FOOTER_RE`, all 8 `SECRET_PATTERNS`, `.tempmediaStorage` & internal auditor exclusion, `@[Side question]` peer separation, image batching, durable-path prioritization, and all 6 `compute_verdict_summary` verdict-ceiling cases.
+- **Plugin icon & repo hygiene:** Added monochrome outline `assets/logo.svg` (wired via `plugin.json`), `.gitignore`, and `CHANGELOG.md`; initialized local Git repository on `main`.
 
 ### Fixed
 - **Cold-Reader isolation (`audit_workflow.py`):** Explicitly barred the Cold-Reader Auditor from reading raw files inside `.user_uploaded/` so it stays strictly cold against Host-Verified Disk Facts A–D and avoids unnecessary image-read token burn.

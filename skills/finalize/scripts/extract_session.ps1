@@ -133,6 +133,27 @@ function Clean-SingleLinePreview {
     return $clean.Substring(0, $MaxChars) + " ..."
 }
 
+function Clip-PreviewWithLineRef {
+    param(
+        [string]$Text,
+        [int]$MaxChars = 600,
+        [int]$LineNum = 0,
+        [switch]$KeepTail
+    )
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    $clean = [regex]::Replace($Text, '(?m)^(?:Created At|Completed At):[^\r\n]*\r?\n?', '').Trim()
+    $clean = ($clean -replace "\r?\n+", " | ") -replace "\s{2,}", " "
+    if ($clean.Length -le $MaxChars) { return $clean }
+    $dropped = $clean.Length - $MaxChars
+    $lineHint = if ($LineNum -gt 0) { "; check line $LineNum of transcript_full.jsonl" } else { "" }
+    if ($KeepTail) {
+        return "... [excerpted $dropped chars$lineHint] ... " + $clean.Substring($clean.Length - $MaxChars)
+    }
+    $headLen = [int]($MaxChars * 0.72)
+    $tailLen = [Math]::Max(40, $MaxChars - $headLen)
+    return $clean.Substring(0, $headLen) + " ... [excerpted $dropped chars$lineHint] ... " + $clean.Substring($clean.Length - $tailLen)
+}
+
 function Test-TaskFailureText {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $false }
@@ -145,7 +166,10 @@ function Test-TaskFailureText {
 }
 
 $lines = Get-Content -LiteralPath $transcriptPath -Encoding UTF8
+$totalTranscriptLines = $lines.Count
 $totalSteps = 0
+$lastStepIndex = -1
+$extractedAtUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 $userTurns = New-Object System.Collections.Generic.List[object]
 $qaExchanges = New-Object System.Collections.Generic.List[object]
 $assistantReplies = New-Object System.Collections.Generic.List[object]
@@ -202,9 +226,48 @@ function Inspect-TaskNotifications {
     }
 }
 
-# Turn-scoped 1-to-1 tool call queue (cleared on every new USER_INPUT or PLANNER_RESPONSE
-# so tool results can never drift across turns even on errors, denials, or background runs).
-$turnToolQueue = New-Object System.Collections.Generic.Queue[object]
+# Turn-scoped tool-slot matcher (cleared on every new USER_INPUT or PLANNER_RESPONSE).
+# Uses signature-aware matching before FIFO fallback so out-of-order parallel tool results
+# (e.g. a fast edit_file failure arriving ahead of a slower run_command) never mispair.
+$turnToolSlots = New-Object System.Collections.Generic.List[object]
+
+function Take-MatchingToolSlot {
+    param(
+        [System.Collections.Generic.List[object]]$Slots,
+        [string]$ContentStr,
+        [bool]$HasJsonExitCode
+    )
+    if ($Slots.Count -eq 0) { return $null }
+    if ($Slots.Count -eq 1) {
+        $s = $Slots[0]
+        $Slots.RemoveAt(0)
+        return $s
+    }
+
+    $preferredNames = $null
+    if ($HasJsonExitCode -or $ContentStr -match 'Command exited with code (-?\d+)|No output from the command|Command output:') {
+        $preferredNames = @("run_command")
+    } elseif ($ContentStr -match '(?m)^(Created file\.|Overwrote file\.|Appended to file\.|Made \d+ replacement|Applied \d+ edit)' -or
+              $ContentStr -match '(?i)\b(?:Target not found|Error editing file|Failed to (?:edit|write)|File already exists)\b') {
+        $preferredNames = @("write_file", "edit_file")
+    } elseif ($ContentStr -match 'Timer scheduled|Cron scheduled') {
+        $preferredNames = @("schedule")
+    }
+
+    if ($null -ne $preferredNames) {
+        for ($idx = 0; $idx -lt $Slots.Count; $idx++) {
+            if ($Slots[$idx].name -in $preferredNames) {
+                $matched = $Slots[$idx]
+                $Slots.RemoveAt($idx)
+                return $matched
+            }
+        }
+    }
+
+    $fallback = $Slots[0]
+    $Slots.RemoveAt(0)
+    return $fallback
+}
 
 for ($i = 0; $i -lt $lines.Count; $i++) {
     $lineNum = $i + 1
@@ -222,6 +285,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
 
     $totalSteps++
     $stepIdx = if ($null -ne $entry.step_index) { [int]$entry.step_index } else { $i }
+    if ($stepIdx -gt $lastStepIndex) { $lastStepIndex = $stepIdx }
     $stepType = [string]$entry.type
     $status = [string]$entry.status
     $createdAt = [string]$entry.created_at
@@ -244,7 +308,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
     }
 
     if ($stepType -eq "USER_INPUT") {
-        $turnToolQueue.Clear()
+        $turnToolSlots.Clear()
         $userContent = [string]$entry.content
         $hydrated = $false
         if ($hasTrunc) {
@@ -267,7 +331,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
         })
     }
     elseif ($stepType -eq "PLANNER_RESPONSE") {
-        $turnToolQueue.Clear()
+        $turnToolSlots.Clear()
         if (-not [string]::IsNullOrWhiteSpace([string]$entry.content)) {
             $rawReply = [string]$entry.content
             $assistantReplies.Add([pscustomobject]@{
@@ -376,16 +440,25 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     }
                 }
                 elseif ($tName -notin @("read_file", "update_focus", "update_steps")) {
+                    $argsPreview = ""
+                    if ($null -ne $tArgs) {
+                        try {
+                            $argsJson = ($tArgs | ConvertTo-Json -Compress -Depth 4)
+                            $argsJson = [regex]::Replace($argsJson, '(?i)("(?:password|passwd|secret|token|api_?key|authorization|cookie|private_?key|bearer)"\s*:\s*)"[^"]*"', '$1"[REDACTED]"')
+                            $argsPreview = Truncate-Text $argsJson 240
+                        } catch { }
+                    }
                     $otObj = [pscustomobject]@{
                         step_index = $stepIdx
                         tool = $tName
+                        args_preview = $argsPreview
                         outcome = "completed"
                         preview = ""
                     }
                     $slot.ref = $otObj
                 }
 
-                $turnToolQueue.Enqueue($slot)
+                $turnToolSlots.Add($slot)
             }
         }
     }
@@ -398,7 +471,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
             }
         }
         Inspect-TaskNotifications $sysContent $lineNum $stepIdx
-        $sysPreview = Clean-SingleLinePreview $sysContent 500
+        $sysPreview = Clip-PreviewWithLineRef $sysContent 1200 $lineNum
         if (-not [string]::IsNullOrWhiteSpace($sysPreview)) {
             $systemEvents.Add([pscustomobject]@{
                 line = $lineNum
@@ -411,10 +484,11 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
     }
     elseif ($stepType -eq "GENERIC") {
         $contentStr = [string]$entry.content
-        $matchedSlot = if ($turnToolQueue.Count -gt 0) { $turnToolQueue.Dequeue() } else { $null }
         $hasJsonExitCode = ($null -ne $entry.PSObject.Properties['exit_code'] -and $null -ne $entry.exit_code)
         $jsonExitCode = if ($hasJsonExitCode) { [int]$entry.exit_code } else { $null }
+        $matchedSlot = Take-MatchingToolSlot -Slots $turnToolSlots -ContentStr $contentStr -HasJsonExitCode $hasJsonExitCode
         $recordedNonZeroCmd = $false
+        $recordedFileIssue = $false
 
         Inspect-TaskNotifications $contentStr $lineNum $stepIdx
 
@@ -450,10 +524,8 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 }
                 if ($cmdText -match '(?s)Command output:\s*(.+)$') {
                     $rawOut = $Matches[1].Trim()
-                    if ($rawOut.Length -gt 450) {
-                        $cmdObj.output_snippet = "... " + ($rawOut.Substring($rawOut.Length - 450) -replace "`r?`n", " | ")
-                    } elseif ($rawOut.Length -gt 0) {
-                        $cmdObj.output_snippet = ($rawOut -replace "`r?`n", " | ")
+                    if ($rawOut.Length -gt 0) {
+                        $cmdObj.output_snippet = Clip-PreviewWithLineRef $rawOut 700 $lineNum -KeepTail
                     }
                 }
                 if ($hasJsonExitCode) {
@@ -502,8 +574,9 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
             elseif ($matchedSlot.name -in @("write_file", "edit_file") -and $null -ne $matchedSlot.ref) {
                 $wfObj = $matchedSlot.ref
                 $isKnownSuccess = ($contentStr -match '(?m)^(Created file\.|Overwrote file\.|Appended to file\.|Made \d+ replacement|Applied \d+ edit)')
-                if ($status -ne "DONE" -or (-not $isKnownSuccess -and $contentStr -match '(?im)(^|\b)(error:|failed|permission denied|target not found|could not|denied)')) {
+                if ($status -ne "DONE" -or (-not $isKnownSuccess -and $contentStr -match '(?im)(^|\b)(error:|failed|permission denied|target not found|could not|denied|already exists)')) {
                     $wfObj.outcome = "CHECK_ERROR ($status)"
+                    $recordedFileIssue = $true
                     if ($status -eq "DONE") {
                         $problemSteps.Add([pscustomobject]@{
                             line = $lineNum
@@ -518,7 +591,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 }
             }
             elseif ($matchedSlot.name -eq "search_web" -and $null -ne $matchedSlot.ref) {
-                $matchedSlot.ref.result_preview = Clean-SingleLinePreview $contentStr 320
+                $matchedSlot.ref.result_preview = Clip-PreviewWithLineRef $contentStr 600 $lineNum
             }
             elseif ($matchedSlot.name -in @("invoke_subagent", "run_workflow", "schedule") -and $null -ne $matchedSlot.ref) {
                 $swObj = $matchedSlot.ref
@@ -531,7 +604,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 } else {
                     $swObj.outcome = "completed"
                 }
-                $swObj.result_preview = Clean-SingleLinePreview $contentStr 360
+                $swObj.result_preview = Clip-PreviewWithLineRef $contentStr 600 $lineNum
             }
             elseif ($matchedSlot.name -eq "manage_task" -and $null -ne $matchedSlot.ref) {
                 $mtRef = $matchedSlot.ref
@@ -550,8 +623,8 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
             elseif ($null -ne $matchedSlot.ref -and $matchedSlot.name -notin @("read_file", "update_focus", "update_steps")) {
                 $otObj = $matchedSlot.ref
                 $otObj.outcome = if ($status -and $status -ne "DONE") { "status: $status" } else { "completed" }
-                $otObj.preview = Clean-SingleLinePreview $contentStr 280
-                if ($status -ne "DONE" -or $otObj.tool -like "mcp_*" -or $otObj.tool -in @("send_message", "swarm", "search_marketplace", "list_plugin_accounts")) {
+                $otObj.preview = Clip-PreviewWithLineRef $contentStr 500 $lineNum
+                if ($status -ne "DONE" -or $otObj.tool -like "mcp_*" -or $otObj.tool -in @("send_message", "swarm", "search_marketplace", "list_plugin_accounts", "manage_subagents", "define_subagent")) {
                     $otherToolEvents.Add($otObj)
                 }
             }
@@ -563,6 +636,17 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 step_index = $stepIdx
                 type = "UNMATCHED_NONZERO_COMMAND"
                 status = "EXIT_$jsonExitCode"
+                detail = Clean-SingleLinePreview $contentStr 350
+            })
+        }
+        if (-not $recordedFileIssue -and $status -eq "DONE" -and ($null -eq $matchedSlot -or $matchedSlot.name -notin @("run_command", "read_file", "search_web")) -and
+            $contentStr -match '(?im)(?:^|\b)(?:target not found|error editing file|failed to (?:edit|write) file|cannot overwrite existing file)') {
+            # Safety net: never drop a file edit/write failure even if parallel tool results arrived out of order.
+            $problemSteps.Add([pscustomobject]@{
+                line = $lineNum
+                step_index = $stepIdx
+                type = "UNMATCHED_FILE_EDIT_ISSUE"
+                status = "CHECK"
                 detail = Clean-SingleLinePreview $contentStr 350
             })
         }
@@ -590,11 +674,13 @@ for ($k = 0; $k -lt $lines.Count; $k++) {
     }
 }
 
+$reportedFailedTaskIds = @{}
 foreach ($c in $commandsRun) {
     if ($c.task_id -and $taskResolutions.ContainsKey($c.task_id)) {
         $res = $taskResolutions[$c.task_id]
         if ($res.state -eq "failed") {
             $c.exit_info = "backgrounded, FAILED later"
+            $reportedFailedTaskIds[$c.task_id] = $true
             $problemSteps.Add([pscustomobject]@{
                 line = $res.line
                 step_index = $res.step_index
@@ -614,6 +700,7 @@ foreach ($sw in $subagentsAndWorkflows) {
         $res = $taskResolutions[$sw.task_id]
         if ($res.state -eq "failed") {
             $sw.outcome = "backgrounded, FAILED later"
+            $reportedFailedTaskIds[$sw.task_id] = $true
             $problemSteps.Add([pscustomobject]@{
                 line = $res.line
                 step_index = $res.step_index
@@ -626,6 +713,19 @@ foreach ($sw in $subagentsAndWorkflows) {
         } else {
             $sw.outcome = "backgrounded, finished later"
         }
+    }
+}
+# Safety net: preserve any failed background task even if its launch slot was unmatched
+foreach ($tid in $taskResolutions.Keys) {
+    $res = $taskResolutions[$tid]
+    if ($res.state -eq "failed" -and -not $reportedFailedTaskIds.ContainsKey($tid)) {
+        $problemSteps.Add([pscustomobject]@{
+            line = $res.line
+            step_index = $res.step_index
+            type = "BACKGROUND_TASK_FAILED"
+            status = "FAILED"
+            detail = "($tid) — $($res.detail)"
+        })
     }
 }
 $resolvedProblems = @($problemSteps | Where-Object {
@@ -701,7 +801,28 @@ foreach ($gid in $guidSet.Keys) {
         }
     }
 }
-$tempMediaRefs = @([regex]::Matches($rawAll, '(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)([A-Za-z0-9._-]{3,}\.[A-Za-z0-9]{1,8})') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$tempMediaSet = @{}
+foreach ($m in [regex]::Matches($rawAll, '(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)(?![nrt](?:\s|$|["'',;\\]))([A-Za-z0-9._()\[\]\-\u0080-\uFFFF]{2,}\.[A-Za-z0-9]{1,8})')) {
+    $tempMediaSet[$m.Groups[1].Value] = $true
+}
+# Also detect real files on disk inside tempmediaStorage (handles spaces, unicode, nested paths safely)
+$tempMediaDir = Join-Path $brainRoot "tempmediaStorage"
+try {
+    if (Test-Path -LiteralPath $tempMediaDir -PathType Container -ErrorAction Stop) {
+        $tmFiles = @(Get-ChildItem -LiteralPath $tempMediaDir -Recurse -File -Force -ErrorAction Stop | Select-Object -First 2000)
+        foreach ($tmf in $tmFiles) {
+            $tmRel = $tmf.FullName.Substring($tempMediaDir.Length).TrimStart('\', '/')
+            $tmRelPosix = $tmRel -replace '\\', '/'
+            if ($rawAll.Contains("tempmediaStorage/$tmRelPosix") -or
+                $rawAll.Contains("tempmediaStorage\/$tmRelPosix") -or
+                $rawAll.Contains("tempmediaStorage\\$($tmRel -replace '\\', '\\')") -or
+                $rawAll.Contains("tempmediaStorage\$tmRel")) {
+                $tempMediaSet[$tmRelPosix] = $true
+            }
+        }
+    }
+} catch { }
+$tempMediaRefs = @($tempMediaSet.Keys | Sort-Object -Unique)
 
 # Scan ephemeral brain directory (excluding .system_generated/, .tempmediaStorage/, and _finalize_* temp files)
 $brainArtifacts = New-Object System.Collections.Generic.List[object]
@@ -727,74 +848,102 @@ foreach ($f in $allBrainFiles) {
     }
 }
 
-# Resolve Desktop cleanly (with OneDrive Desktop fallback on Windows)
-$desktopDir = Join-Path $env:USERPROFILE "Desktop"
-$desktopExists = $false
-try { $desktopExists = Test-Path -LiteralPath $desktopDir -PathType Container -ErrorAction Stop } catch { $desktopExists = $true }
-if (-not $desktopExists) {
-    $oneDriveDesktop = Join-Path $env:USERPROFILE "OneDrive\Desktop"
+# Resolve Desktop cleanly (Shell API -> Windows User Shell Folders registry -> local Desktop -> OneDrive fallback).
+# Note: [Environment]::GetFolderPath('Desktop') can return "" inside Windows terminal sandboxes, so preserve
+# the local Desktop default unless OneDrive is explicitly configured or local Desktop does not exist.
+$desktopDir = ""
+try {
+    $shellDesktop = [Environment]::GetFolderPath('Desktop')
+    if (-not [string]::IsNullOrWhiteSpace($shellDesktop)) {
+        $desktopDir = $shellDesktop
+    }
+} catch { }
+if ([string]::IsNullOrWhiteSpace($desktopDir)) {
     try {
-        if (Test-Path -LiteralPath $oneDriveDesktop -PathType Container -ErrorAction Stop) {
-            $desktopDir = $oneDriveDesktop
+        $regDesktop = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -Name Desktop -ErrorAction Stop).Desktop
+        if (-not [string]::IsNullOrWhiteSpace($regDesktop)) {
+            $desktopDir = [Environment]::ExpandEnvironmentVariables($regDesktop)
         }
     } catch { }
+}
+if ([string]::IsNullOrWhiteSpace($desktopDir)) {
+    $homeBase = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { $HOME }
+    $localDesktop = Join-Path $homeBase "Desktop"
+    $desktopExists = $false
+    try { $desktopExists = Test-Path -LiteralPath $localDesktop -PathType Container -ErrorAction Stop } catch { $desktopExists = $true }
+    if ($desktopExists) {
+        $desktopDir = $localDesktop
+    } else {
+        $oneDriveDesktop = Join-Path $homeBase "OneDrive\Desktop"
+        $hasOneDrive = $false
+        try { $hasOneDrive = Test-Path -LiteralPath $oneDriveDesktop -PathType Container -ErrorAction Stop } catch { }
+        $desktopDir = if ($hasOneDrive) { $oneDriveDesktop } else { $localDesktop }
+    }
 }
 
 $suggestedSaveDir = $desktopDir
 $workspaceInfo = New-Object System.Collections.Generic.List[string]
+$workspaceInputs = @($WorkspacePath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) })
 
-if (-not [string]::IsNullOrWhiteSpace($WorkspacePath) -and (Test-Path -LiteralPath $WorkspacePath)) {
-    $wsFull = [System.IO.Path]::GetFullPath($WorkspacePath).TrimEnd('\', '/')
-    $workspaceInfo.Add("- **Workspace Path:** ``$wsFull``")
-    $candidateDirs = @("docs\sessions", "docs", "sessions", "notes")
-    $foundDir = $null
-    foreach ($cand in $candidateDirs) {
-        $fullCand = Join-Path $wsFull $cand
-        if (Test-Path -LiteralPath $fullCand -PathType Container) {
-            $foundDir = $fullCand
-            break
-        }
-    }
-    if ($foundDir) {
-        $suggestedSaveDir = $foundDir
-        $workspaceInfo.Add("- **Existing docs/notes folder found:** ``$foundDir``")
-    } else {
-        $suggestedSaveDir = $wsFull
-        $workspaceInfo.Add("- **Existing docs/notes folder:** None (save cleanly at workspace root without creating new directories)")
-    }
-
+if ($workspaceInputs.Count -gt 0) {
     $gitExe = (Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $gitExe) {
         foreach ($cand in @("C:\Program Files\Git\cmd\git.exe", "C:\Program Files (x86)\Git\cmd\git.exe")) {
             if (Test-Path -LiteralPath $cand) { $gitExe = $cand; break }
         }
     }
-    if ($gitExe) {
-        try {
-            $inGit = (& $gitExe -C $wsFull rev-parse --is-inside-work-tree 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $inGit -eq "true") {
-                $branch = (& $gitExe -C $wsFull branch --show-current 2>$null | Out-String).Trim()
-                $gitStatus = @(& $gitExe -C $wsFull status --short --untracked-files=all 2>$null)
-                $workspaceInfo.Add("- **Git Branch:** ``$branch``")
-                if ($gitStatus.Count -gt 0) {
-                    $workspaceInfo.Add("- **Git Status (dirty/untracked):**")
-                    foreach ($gs in ($gitStatus | Select-Object -First 40)) {
-                        $workspaceInfo.Add("  - ``$gs``")
-                    }
-                    if ($gitStatus.Count -gt 40) {
-                        $workspaceInfo.Add("  - ... ($($gitStatus.Count - 40) more entries)")
+    $wsIndex = 0
+    foreach ($wsRaw in $workspaceInputs) {
+        $wsIndex++
+        $wsFull = [System.IO.Path]::GetFullPath($wsRaw).TrimEnd('\', '/')
+        $wsLabel = if ($workspaceInputs.Count -gt 1) { "Workspace Path #$wsIndex" } else { "Workspace Path" }
+        $workspaceInfo.Add("- **${wsLabel}:** ``$wsFull``")
+        if ($wsIndex -eq 1) {
+            $candidateDirs = @("docs\sessions", "docs", "sessions", "notes")
+            $foundDir = $null
+            foreach ($cand in $candidateDirs) {
+                $fullCand = Join-Path $wsFull $cand
+                if (Test-Path -LiteralPath $fullCand -PathType Container) {
+                    $foundDir = $fullCand
+                    break
+                }
+            }
+            if ($foundDir) {
+                $suggestedSaveDir = $foundDir
+                $workspaceInfo.Add("- **Existing docs/notes folder found:** ``$foundDir``")
+            } else {
+                $suggestedSaveDir = $wsFull
+                $workspaceInfo.Add("- **Existing docs/notes folder:** None (save cleanly at workspace root without creating new directories)")
+            }
+        }
+
+        if ($gitExe) {
+            try {
+                $inGit = (& $gitExe -C $wsFull rev-parse --is-inside-work-tree 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -eq 0 -and $inGit -eq "true") {
+                    $branch = (& $gitExe -C $wsFull branch --show-current 2>$null | Out-String).Trim()
+                    $gitStatus = @(& $gitExe -C $wsFull status --short --untracked-files=all 2>$null)
+                    $workspaceInfo.Add("- **Git Branch:** ``$branch``")
+                    if ($gitStatus.Count -gt 0) {
+                        $workspaceInfo.Add("- **Git Status (dirty/untracked):**")
+                        foreach ($gs in ($gitStatus | Select-Object -First 40)) {
+                            $workspaceInfo.Add("  - ``$gs``")
+                        }
+                        if ($gitStatus.Count -gt 40) {
+                            $workspaceInfo.Add("  - ... ($($gitStatus.Count - 40) more entries)")
+                        }
+                    } else {
+                        $workspaceInfo.Add("- **Git Status:** Clean")
                     }
                 } else {
-                    $workspaceInfo.Add("- **Git Status:** Clean")
+                    $workspaceInfo.Add("- **Git Repository:** No")
                 }
-            } else {
-                $workspaceInfo.Add("- **Git Repository:** No")
+            } catch {
+                $workspaceInfo.Add("- **Git Check:** Unavailable")
             }
-        } catch {
-            $workspaceInfo.Add("- **Git Check:** Unavailable")
+        } else {
+            $workspaceInfo.Add("- **Git Check:** git not found")
         }
-    } else {
-        $workspaceInfo.Add("- **Git Check:** git not found")
     }
 } else {
     $workspaceInfo.Add("- **Workspace Path:** None (non-workspace conversation)")
@@ -815,6 +964,7 @@ function Build-ExtractMarkdown {
     [void]$sb.AppendLine("- **Brain Directory:** ``$brainDirFull``")
     [void]$sb.AppendLine("- **Transcript (compact):** ``$transcriptPath``")
     [void]$sb.AppendLine("- **Transcript (full):** ``$transcriptFullPath`` (exists: $hasFullTranscript)")
+    [void]$sb.AppendLine("- **Transcript Snapshot:** $totalTranscriptLines lines (last step_index: $lastStepIndex, extracted_utc: $extractedAtUtc)")
     [void]$sb.AppendLine("- **Suggested Save Directory:** ``$suggestedSaveDir``")
     [void]$sb.AppendLine("- **Stats:** $totalSteps total steps | $($userTurns.Count) user turns | $($qaExchanges.Count) Q&A exchanges | $($assistantReplies.Count) assistant replies | $($writtenFiles.Count) file write/edit calls | $($commandsRun.Count) shell commands | $($webSearches.Count) web searches | $($systemEvents.Count) system events | $($problemSteps.Count) errors/non-zero/non-DONE steps | $($truncatedSteps.Count) truncated lines")
     [void]$sb.AppendLine("")
@@ -984,7 +1134,8 @@ function Build-ExtractMarkdown {
             }
         }
         foreach ($ot in $otherToolEvents) {
-            [void]$sb.AppendLine("- Step $($ot.step_index) ($($ot.tool), $($ot.outcome)): ``$($ot.preview)``")
+            $argsPart = if (-not [string]::IsNullOrWhiteSpace($ot.args_preview)) { " args: ``$($ot.args_preview)``" } else { "" }
+            [void]$sb.AppendLine("- Step $($ot.step_index) ($($ot.tool), $($ot.outcome)):$argsPart -> ``$($ot.preview)``")
         }
         foreach ($se in $systemEvents) {
             $failTag = if ($se.is_failure) { " **[FAILURE/ERROR SIGNAL]**" } else { "" }
@@ -1030,6 +1181,9 @@ $summaryObj = [pscustomobject]@{
     transcriptPath = $transcriptPath
     transcriptFullPath = $transcriptFullPath
     suggestedSaveDir = $suggestedSaveDir
+    transcriptLines = $totalTranscriptLines
+    lastStepIndex = $lastStepIndex
+    extractedAtUtc = $extractedAtUtc
     totalSteps = $totalSteps
     userTurns = $userTurns.Count
     qaExchanges = $qaExchanges.Count

@@ -51,7 +51,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 2. Run the deterministic extractor script ([extract_session.ps1](./scripts/extract_session.ps1)) so early or compacted turns, Q&A answers, command outputs, git status, and linked child-agent storage are inspected:
    - **Windows (`pwsh`):**
      ```powershell
-     pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/extract_session.ps1" -BrainDir "<Artifact Directory Path>" -WorkspacePath "<primary-workspace-or-empty>"
+     pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/extract_session.ps1" -BrainDir "<Artifact Directory Path>" -WorkspacePath "<primary-workspace-or-semicolon-separated-workspaces-or-empty>"
      ```
    - *(If `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
 3. Read `<BrainDir>/scratch/_finalize_stage1_index.md` (the compact Stage 1 index—usually fits in one `read_file` call even on very long chats; consult `<BrainDir>/scratch/_finalize_extract.md` or spot-check specific lines of `transcript_full.jsonl` in parallel only if early compacted replies or substantive `[TRUNCATED]` outputs matter).
@@ -63,7 +63,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 5. **PAUSE and present a concise, glanceable Stage 1 Report** (~12–20 lines max):
    - **Session Scope:** 1–2 lines summarizing the main threads covered.
    - **Rough Edges / Unverified Items:** Bullet list (or `None found`).
-   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable if the user already has local copies or doesn't need raw uploads after distillation), or whether specific files should be flagged to copy out before deletion (or `None`).
+   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable, **and** remind briefly that Stage 3 does not re-read raw images/PDFs marked disposable—only approve `.user_uploaded/` if local originals exist or untranscribed visual details aren't needed), or whether specific files should be flagged to copy out before deletion (or `None`).
    - **Proposed Save Path:** Exact path following Rule 5.
    - **Next Step Prompt:** Ask concisely for the user's go-ahead—whether to fix/verify/move anything first, change the save path, or seal & audit now.
    - **STOP HERE.** Do not run Stage 2 until the user responds.
@@ -74,7 +74,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 
 Once the user gives the go-ahead:
 
-1. **Batch in parallel:** Re-run `extract_session.ps1` (so `_finalize_extract.md` includes the user's Stage 1 checkpoint reply and any approved fixes) AND read [output-template.md](./references/output-template.md) (plus check if the target save path already exists).
+1. **Batch in parallel (AFTER any Stage 1.5 fixes/commands finish):** Re-run `extract_session.ps1` so `_finalize_extract.md` is fresh and includes the user's Stage 1 checkpoint reply plus any approved fixes/commands (Stage 3 deterministically blocks on stale extracts!) AND read [output-template.md](./references/output-template.md) (plus check if the target save path already exists).
 2. Write the permanent Markdown file to the confirmed durable destination using `write_file`:
    - **Exclude `/finalize` self-mechanics** (don't narrate Stage 1's internal script calls or Stage 3's host/audit checks—frame live disk checks naturally as facts to verify—but DO reflect the user's Stage 1 decisions and accepted open loops).
    - **Top Layer (Human Glance):** Clear title, metadata, 3–5 bullet `At a Glance`, explicit `Deliverables & Where They Live` (including this finalized Markdown file itself under durable disk files, plus anything still inside conversation storage to download/copy—if **>10** undownloaded files remain, keep `Deliverables & Where They Live` as a short grouped summary and place itemized file paths in an `## Appendix: Ephemeral File Inventory` at the bottom so the top stays a 10-second human glance!), and `For a Future AI Picking This Up`.
@@ -102,17 +102,18 @@ Immediately after writing the Markdown file:
        "brain_dir": "<BrainDir>",
        "workspace_paths": ["<workspace-if-any>"],
        "user_accepted_open_loops": "<concise summary of open loops user approved in Stage 1, or 'None'>",
-       "user_disposable_files": ["<any scratch/brain files OR whole folders like 'scratch/' or '.user_uploaded/' the user confirmed disposable in Stage 1>"],
+       "user_disposable_files": ["<ONLY files or specific subfolders like 'scratch/' or '.user_uploaded/' the user actually approved disposable in Stage 1—Transcript Auditor verifies this against the transcript, and root '.' is rejected>"],
        "auditors": ["transcript", "cold_reader"],
        "round_num": 1
      }
      ```
-2. Inspect the JSON output (`verdict_ceiling`, `audit_incomplete`, `markdown_sha256`, `host_blockers`—which includes deterministic host-side secret scanning and storage checks—plus both auditors' findings, including `unlisted_stranded_assets` vs. `assets_requiring_download`).
+2. Inspect the JSON output (`verdict_ceiling`, `verdict_display`, `handoff_caveats`, `audit_incomplete`, `markdown_sha256`, `host_blockers`—which includes extract freshness, expanded secret scanning, and broad-disposable checks—`host_protected_assets`, `verified_durable_copies`, plus both auditors' findings including `unapproved_disposables`, `unlisted_stranded_assets`, and `assets_requiring_download`).
 3. **Bounded Auto-Tighten Loop (maximum 2 repair rounds, ONLY on the Markdown file):**
+   - If `host_blockers` reports a stale `_finalize_extract.md`, re-run `extract_session.ps1` first before re-running Stage 3. If `unapproved_disposables` flags entries the user didn't actually approve, remove them from `user_disposable_files` and list any resulting stranded items in the Markdown.
    - If the auditors or `host_blockers` flag **Markdown-fixable gaps** (omitted context, unclear cold-reader phrasing, missing re-verification steps, misclassified verified vs. unverified claims, unredacted secrets, or `unlisted_stranded_assets` missing from `"Still inside this conversation"`):
      - Edit **ONLY the distilled Markdown file** to fix every reported issue (NEVER touch project code/work files silently).
      - Re-run `audit_workflow.py` with `round_num: 2` (and `round_num: 3` at most if a second repair was needed), **always passing both `["transcript", "cold_reader"]`**.
-   - If an auditor flags an **actual underlying work blocker** (e.g. an unverified code change) or **remaining `assets_requiring_download`** (non-trivial files still living only in conversation storage even after being listed in the Markdown): do **NOT** touch project files; keep them accurately disclosed in the Markdown and surface them in the final verdict (`SAFE_AFTER_SAVING_ASSETS` if only downloads remain, else `NOT_SAFE_TO_DELETE`).
+   - If an auditor flags an **actual underlying work blocker** (e.g. an unverified code change) or **remaining `assets_requiring_download` / `host_protected_assets`** (unapproved non-scratch artifacts, uploads, or child deliverables lacking a SHA-256-verified durable copy on disk): do **NOT** touch project files; keep them accurately disclosed in the Markdown and surface them in the final verdict (`SAFE_AFTER_SAVING_ASSETS` if only downloads remain, else `NOT_SAFE_TO_DELETE`).
 4. **Append the Audit Stamp Footer:** Once the final audit round finishes, append (or replace any existing `<!-- finalize-audit-stamp -->` block at the very bottom of the Markdown file) with:
    ```markdown
    <!-- finalize-audit-stamp -->
@@ -125,17 +126,19 @@ Immediately after writing the Markdown file:
 
 ## Final Output — Honest Verdict + Deliverables Checklist
 
-Present a **short, glanceable** closing summary (never auto-delete or archive):
+Present a **concise, balanced** closing summary (critical facts immediately glanceable without drowning in detail—the Markdown file itself holds the complete self-contained record; never auto-delete or archive):
 
-1. **Verdict** — Must strictly obey `verdict_ceiling` from the final `audit_workflow.py` run:
-   - **`SAFE TO DELETE`** *(ONLY when `verdict_ceiling == "SAFE_TO_DELETE"` and `audit_incomplete` is `false`)*
+1. **Verdict** — Must strictly obey `verdict_ceiling` and `verdict_display` from the final `audit_workflow.py` run:
+   - **`SAFE TO DELETE`** *(ONLY when `verdict_ceiling == "SAFE_TO_DELETE"`, `audit_incomplete` is `false`, and zero open loops / unverified claims are recorded)*
+   - **`SAFE TO DELETE (OPEN ITEMS RECORDED)`** *(when `verdict_ceiling == "SAFE_TO_DELETE"` and `audit_incomplete` is `false`, but `handoff_caveats` detects open loops or unverified claims inside the handoff—chat is genuinely safe to delete without data loss, while clearly signaling open/unverified items)*
    - **`SAFE TO DELETE ONLY AFTER DOWNLOADING/SAVING LISTED ITEMS`** *(when `verdict_ceiling == "SAFE_AFTER_SAVING_ASSETS"` and `audit_incomplete` is `false`)*
    - **`NOT SAFE TO DELETE`** *(when `verdict_ceiling == "NOT_SAFE_TO_DELETE"` or `audit_incomplete` is `true`, listing every remaining blocking reason verbatim)*
+   - **Caveats line (when `handoff_caveats.caveats_summary` is non-empty):** Print the host-computed 1-line summary right under the verdict (e.g. `Recorded inside handoff: 2 open loops · 1 unverified claim · 3 uncommitted git files`), followed by at most **1–3 short bullets** naming the key open loops / unverified items so deleting without opening the file still carries zero surprises.
 2. **Deliverables Checklist:**
    - **Already saved on disk:** Clickable `file://` link to the finalized Markdown file + any durable project/output files from the session *(noting that deleting the chat will NOT delete files saved on disk)*.
-   - **Must download/copy before deleting:** Exact list of any remaining items inside conversation/child storage, **OR** explicitly confirm: *"Nothing else needs to be downloaded—every deliverable is already saved durably on disk."*
+   - **Must download/copy before deleting:** Exact list of any remaining items from `assets_requiring_download` / `host_protected_assets`, **OR** explicitly confirm: *"Nothing else needs to be downloaded—every deliverable is already saved durably on disk."*
 3. **Audit Receipts (3–5 short bullets):**
    - What the **Transcript Fidelity Auditor** and **Cold-Reader & Reality Auditor** verified.
    - Anything they caught and auto-tightened during Stage 3 (or `"Passed cleanly on Round 1"`).
-   - Any open loops or disputed findings consciously recorded.
+   - Any substantive `minor_suggestions` (1 short bullet, or omit if none) and any disputed findings.
 4. Remind briefly that you left the conversation untouched so they can click Delete whenever ready.

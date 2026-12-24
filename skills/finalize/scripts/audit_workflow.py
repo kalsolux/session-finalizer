@@ -45,8 +45,10 @@ FINALIZE_AUDITOR_MARKERS = (
     "FINALIZE_INTERNAL_AUDITOR",
 )
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif"}
+JUNK_EXACT_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+SCRATCH_JUNK_EXTS = {".tmp", ".bak", ".log", ".pyc", ".pyo"}
 SECRET_PLACEHOLDER_RE = re.compile(
-    r"(?:REDACTED|EXAMPLE|PLACEHOLDER|DUMMY|YOUR_|XXXX|\*\*\*\*|\.\.\.)", re.I
+    r"(?:REDACTED|EXAMPLE|PLACEHOLDER|DUMMY|YOUR_|XXXX|CHANGE_?ME|\*\*\*\*|\.\.\.|<[^>]+>)", re.I
 )
 SECRET_PATTERNS = [
     ("PEM private key block", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
@@ -62,6 +64,22 @@ SECRET_PATTERNS = [
     ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
     ("age secret key", re.compile(r"\bAGE-SECRET-KEY-1[A-Z0-9]{30,}\b")),
     ("JWT token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    (
+        "Database/service URL with credentials",
+        re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql)://[^/\s:@\"'`]+:[^/\s@\"'`]{4,}@"),
+    ),
+    (
+        "Bearer authorization token",
+        re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I),
+    ),
+    (
+        "HuggingFace/npm/PyPI/SendGrid token",
+        re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b"),
+    ),
+    (
+        "Inline secret/password assignment",
+        re.compile(r"\b(?:AWS_SECRET_ACCESS_KEY|DB_PASSWORD|DATABASE_PASSWORD|SMTP_PASSWORD|API_SECRET|CLIENT_SECRET|SECRET_KEY|PRIVATE_KEY)\s*=\s*[\"']?[A-Za-z0-9/+_=!@#$%^&*.-]{12,}[\"']?"),
+    ),
 ]
 
 md_p = pathlib.Path(markdown_path)
@@ -125,6 +143,8 @@ def scan_potential_secrets(md_text: str):
                 seen.add(key)
                 if label == "PEM private key block":
                     preview = "PEM header detected"
+                elif label in ("Database/service URL with credentials", "Bearer authorization token", "Inline secret/password assignment"):
+                    preview = "redacted credential/token detected"
                 elif len(tok) > 14:
                     preview = f"{tok[:6]}...{tok[-4:]}"
                 else:
@@ -155,11 +175,15 @@ def scan_dir_assets(root: pathlib.Path, location: str):
                 size = full_f.stat().st_size
             except Exception:
                 size = -1
-            item_loc = (
-                "user_uploaded_attachment"
-                if location == "this_conversation_storage" and rel_f.parts and rel_f.parts[0] == ".user_uploaded"
-                else location
-            )
+            if location == "this_conversation_storage" and rel_f.parts:
+                if rel_f.parts[0] == ".user_uploaded":
+                    item_loc = "user_uploaded_attachment"
+                elif rel_f.parts[0] == "scratch":
+                    item_loc = "conversation_scratch"
+                else:
+                    item_loc = location
+            else:
+                item_loc = location
             assets.append({
                 "location": item_loc,
                 "relative_path": str(rel_f),
@@ -167,6 +191,23 @@ def scan_dir_assets(root: pathlib.Path, location: str):
                 "size_bytes": size,
             })
     return assets
+
+
+def is_obviously_useless_junk(asset: dict) -> bool:
+    """Identify zero-byte files, OS/Python cache files, and scratch temp/log artifacts
+    that should never trigger overcautious download warnings."""
+    try:
+        if int(asset.get("size_bytes", -1)) == 0:
+            return True
+    except Exception:
+        pass
+    rel = pathlib.Path(asset.get("relative_path") or "")
+    parts_lower = [p.lower() for p in rel.parts]
+    if rel.name.lower() in JUNK_EXACT_NAMES or "__pycache__" in parts_lower:
+        return True
+    if asset.get("location") == "conversation_scratch" and rel.suffix.lower() in SCRATCH_JUNK_EXTS:
+        return True
+    return False
 
 
 def is_finalize_auditor_dir(child_dir: pathlib.Path) -> bool:
@@ -184,11 +225,12 @@ def is_finalize_auditor_dir(child_dir: pathlib.Path) -> bool:
 
 
 def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
-    """Find storage of genuine child conversations (subagents/workflow agents) and user-uploaded
-    temp media referenced in the transcript, while excluding internal /finalize Stage 3 auditors
-    and independent @[Side question] peer conversations."""
+    """Find storage of genuine child (and grandchild) conversations (subagents/workflow agents)
+    and user-uploaded temp media referenced in the transcript, while excluding internal /finalize
+    Stage 3 auditors and independent @[Side question] peer conversations."""
     found = []
-    notes = []
+    priority_notes = []
+    skip_notes = []
     brain_root = own_brain.parent
     own_id = own_brain.name.lower()
     try:
@@ -202,18 +244,24 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
     side_question_ids = set(
         re.findall(r"@\[side question \(conversation (" + GUID_RE.pattern + r")\)", raw_lower)
     )
-    launched_child_ids = set()
-    for pat in (
+    launched_patterns = (
         r"\[agent:[^\]]+\][^\r\n]{0,200}\((" + GUID_RE.pattern + r")\)",
         r'conversationid["\\\s:=]+(' + GUID_RE.pattern + r")",
         r'failed to run agent [\\"]*(' + GUID_RE.pattern + r")",
         r'agent [\\"]*(' + GUID_RE.pattern + r')[\\"]*:',
-    ):
+    )
+    launched_child_ids = set()
+    for pat in launched_patterns:
         launched_child_ids.update(re.findall(pat, raw_lower))
 
-    child_ids = sorted(set(GUID_RE.findall(raw_lower)) - {own_id})
+    seen_cids = {own_id}
+    queue = [(cid, 1) for cid in sorted(set(GUID_RE.findall(raw_lower)) - {own_id})]
     scanned = 0
-    for cid in child_ids:
+    while queue:
+        cid, depth = queue.pop(0)
+        if cid in seen_cids:
+            continue
+        seen_cids.add(cid)
         d = brain_root / cid
         if not d.is_dir():
             continue
@@ -221,29 +269,74 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
         # Conversations created before this one are referenced/mentioned conversations,
         # not children, and deleting this chat does not touch them.
         if created < parent_ctime - 60:
-            notes.append(f"Skipped {cid}: older conversation referenced in transcript (not a child).")
+            skip_notes.append(f"Skipped {cid}: older conversation referenced in transcript (not a child).")
             continue
         if is_finalize_auditor_dir(d):
-            notes.append(f"Skipped {cid}: internal /finalize Stage 3 audit subagent.")
+            skip_notes.append(f"Skipped {cid}: internal /finalize Stage 3 audit subagent.")
             continue
-        if cid in side_question_ids and cid not in launched_child_ids:
+        if depth == 1 and cid in side_question_ids and cid not in launched_child_ids:
             peer_assets = scan_dir_assets(d, f"peer_side_question:{cid}")
-            notes.append(
+            skip_notes.append(
                 f"Skipped peer side-question chat {cid} ({len(peer_assets)} user/artifact file(s)): "
                 f"independent @[Side question] conversation, not a subagent child of this chat."
             )
             continue
         scanned += 1
         if scanned > 60:
-            notes.append("Linked-storage scan capped at 60 child conversations.")
+            priority_notes.append("WARNING: Linked-storage scan capped at 60 child conversations; deeper children may not be listed.")
             break
-        found.extend(scan_dir_assets(d, f"linked_child_conversation:{cid}"))
+        loc_tag = f"linked_child_conversation:{cid}" if depth == 1 else f"linked_grandchild_conversation:{cid}"
+        found.extend(scan_dir_assets(d, loc_tag))
+
+        # Bounded depth-2 traversal: discover grandchild agents launched by a child subagent/workflow
+        if depth < 2:
+            child_t = d / ".system_generated" / "logs" / "transcript_full.jsonl"
+            if not child_t.is_file():
+                child_t = d / ".system_generated" / "logs" / "transcript.jsonl"
+            if child_t.is_file():
+                try:
+                    with child_t.open("r", encoding="utf-8", errors="replace") as cfh:
+                        child_raw = cfh.read(5 * 1024 * 1024).lower()
+                    grandchild_ids = set()
+                    for pat in launched_patterns:
+                        grandchild_ids.update(re.findall(pat, child_raw))
+                    for gcid in sorted(grandchild_ids - seen_cids):
+                        queue.append((gcid, depth + 1))
+                except Exception:
+                    pass
 
     temp_root = brain_root / "tempmediaStorage"
-    temp_names = set(
-        re.findall(r"(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)([A-Za-z0-9._-]{3,}\.[A-Za-z0-9]{1,8})", raw)
+    temp_hits = set(
+        re.findall(
+            r"(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)(?![nrt](?:\s|$|[\"',;\\]))([A-Za-z0-9._()\[\]\-\u0080-\uFFFF]{2,}\.[A-Za-z0-9]{1,8})",
+            raw,
+        )
     )
-    for name in sorted(temp_names):
+    if temp_root.is_dir():
+        try:
+            checked = 0
+            for dirpath, _dirnames, filenames in os.walk(temp_root):
+                for fn in filenames:
+                    checked += 1
+                    if checked > 2000:
+                        break
+                    full_t = pathlib.Path(dirpath) / fn
+                    rel_t = str(full_t.relative_to(temp_root))
+                    rel_posix = rel_t.replace("\\", "/")
+                    rel_win = rel_t.replace("/", "\\")
+                    if (
+                        f"tempmediaStorage/{rel_posix}" in raw
+                        or f"tempmediaStorage\\/{rel_posix}" in raw
+                        or f"tempmediaStorage\\\\{rel_win.replace(chr(92), chr(92) * 2)}" in raw
+                        or f"tempmediaStorage\\{rel_win}" in raw
+                    ):
+                        temp_hits.add(rel_posix)
+                if checked > 2000:
+                    break
+        except Exception:
+            pass
+
+    for name in sorted(temp_hits):
         p = temp_root / name
         if p.is_file():
             found.append({
@@ -252,7 +345,7 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
                 "full_path": str(p),
                 "size_bytes": p.stat().st_size,
             })
-    return found, notes
+    return found, priority_notes + skip_notes
 
 
 def compact_storage_for_prompt(inventory: list, image_batch_threshold: int = 8):
@@ -347,7 +440,10 @@ def extract_and_check_referenced_paths(md_text: str, base_brain: pathlib.Path, w
         )
         deliverables_block = deliv_match.group(1) if deliv_match else ""
         rel_pat = re.compile(
-            r"`([A-Za-z0-9._-]+(?:[/\\][A-Za-z0-9._-]+)+\.[A-Za-z0-9]{1,10})(?:#[^`\r\n]*)?`"
+            r"`([A-Za-z0-9._() -]+(?:[/\\][A-Za-z0-9._() -]+)+\.[A-Za-z0-9]{1,10})(?:#[^`\r\n]*)?`"
+        )
+        root_file_pat = re.compile(
+            r"`([A-Za-z0-9._()-]+\.[A-Za-z0-9]{1,10})(?:#[^`\r\n]*)?`"
         )
         ws_top_dirs = set()
         for wr in ws_roots:
@@ -359,14 +455,21 @@ def extract_and_check_referenced_paths(md_text: str, base_brain: pathlib.Path, w
                 pass
 
         for block_text, in_deliverables in ((deliverables_block, True), (md_text, False)):
-            for rel_raw in rel_pat.findall(block_text):
-                if "://" in rel_raw or rel_raw.startswith(".."):
+            candidates = list(rel_pat.findall(block_text))
+            if in_deliverables:
+                candidates.extend(root_file_pat.findall(block_text))
+            for rel_raw in candidates:
+                rel_raw = rel_raw.strip()
+                if not rel_raw or "://" in rel_raw or rel_raw.startswith("..") or looks_like_cli_command(rel_raw):
+                    continue
+                if len(rel_raw.split()) > 6:
                     continue
                 rel_posix = rel_raw.replace("\\", "/")
+                has_sep = "/" in rel_posix
                 first_seg = rel_posix.split("/", 1)[0].lower()
                 if first_seg in ("brain", "scratch", ".user_uploaded", ".system_generated", ".tempmediastorage", "http", "https"):
                     continue
-                if not in_deliverables and first_seg not in ws_top_dirs:
+                if not in_deliverables and has_sep and first_seg not in ws_top_dirs:
                     continue
                 resolved_hit = None
                 for wr in ws_roots:
@@ -374,6 +477,10 @@ def extract_and_check_referenced_paths(md_text: str, base_brain: pathlib.Path, w
                     if cand.exists():
                         resolved_hit = cand
                         break
+                if not has_sep and resolved_hit is None:
+                    # For bare single-segment filenames inside Deliverables, skip obvious non-file examples unless rooted
+                    if rel_raw.lower().endswith((".com", ".org", ".io", ".net")):
+                        continue
                 target_path = resolved_hit if resolved_hit is not None else (ws_roots[0] / rel_posix)
                 key = norm(target_path)
                 if key in seen:
@@ -441,6 +548,14 @@ def git_state(ws: str, md_path: pathlib.Path):
                 excluded.append(line)
             else:
                 dirty.append(line)
+        diff_stat_lines = []
+        for diff_args in (("diff", "--stat"), ("diff", "--cached", "--stat")):
+            dr = run(*diff_args)
+            if dr.returncode == 0 and dr.stdout.strip():
+                for dl in dr.stdout.splitlines():
+                    if md_rel and md_rel in dl.replace("\\", "/"):
+                        continue
+                    diff_stat_lines.append(dl.rstrip())
         return {
             "workspace": ws,
             "git_available": True,
@@ -449,10 +564,178 @@ def git_state(ws: str, md_path: pathlib.Path):
             "branch": branch,
             "dirty_count": len(dirty),
             "dirty_entries": dirty[:80],
+            "diff_stat": diff_stat_lines[:40],
             "excluded_finalized_markdown_entry": excluded,
         }
     except Exception as exc:
         return {"workspace": ws, "git_available": True, "error": repr(exc)}
+
+
+def check_extract_freshness(
+    extract_file: pathlib.Path,
+    transcript_file: pathlib.Path,
+    md_file: pathlib.Path,
+    base_brain: pathlib.Path,
+):
+    """Detect stale _finalize_extract.md snapshots (e.g., if user sent follow-up replies or
+    fixes/commands ran after Stage 1 extraction without re-running extract_session.ps1).
+    Expected Stage 2/3 activity (writing/editing md_file, running extract_session.ps1 or
+    audit_workflow.py, read_file, update_focus/steps) is allowed and never triggers false alarms."""
+    issues = []
+    if not extract_file.is_file() or not transcript_file.is_file():
+        return issues
+    try:
+        extract_head = extract_file.read_text(encoding="utf-8", errors="replace")[:4000]
+        t_lines = transcript_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return issues
+
+    snap_match = re.search(r"Transcript Snapshot:\*\*\s*(\d+)\s+lines", extract_head)
+    md_norm = norm(md_file)
+    scratch_dir = base_brain / "scratch"
+
+    if snap_match:
+        snap_lines = int(snap_match.group(1))
+        for idx in range(snap_lines, len(t_lines)):
+            raw = t_lines[idx].strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except Exception:
+                continue
+            stype = str(entry.get("type") or "")
+            line_no = idx + 1
+            if stype == "USER_INPUT":
+                issues.append(
+                    f"Stale _finalize_extract.md: new USER_INPUT at transcript line {line_no} occurred after "
+                    f"extraction snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
+                )
+                break
+            if stype == "PLANNER_RESPONSE":
+                for tc in (entry.get("tool_calls") or []):
+                    tname = str(tc.get("name") or "")
+                    targs = tc.get("args") or {}
+                    if tname in ("write_file", "edit_file"):
+                        raw_p = str(targs.get("Path") or "").strip('"')
+                        if raw_p:
+                            p_obj = pathlib.Path(raw_p)
+                            if norm(p_obj) != md_norm and not is_inside_dir(p_obj, scratch_dir):
+                                issues.append(
+                                    f"Stale _finalize_extract.md: '{tname}' modified '{raw_p}' at line {line_no} "
+                                    f"after extraction snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
+                                )
+                                break
+                    elif tname == "run_command":
+                        cmd_str = str(targs.get("CommandLine") or "")
+                        if "extract_session.ps1" not in cmd_str:
+                            issues.append(
+                                f"Stale _finalize_extract.md: shell command ran at line {line_no} after extraction "
+                                f"snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
+                            )
+                            break
+                    elif tname in ("invoke_subagent", "swarm"):
+                        issues.append(
+                            f"Stale _finalize_extract.md: '{tname}' ran at line {line_no} after extraction "
+                            f"snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
+                        )
+                        break
+                if issues:
+                    break
+    else:
+        # Fallback for manual/non-PowerShell extracts without snapshot header: compare user-turn count
+        t_user_steps = set()
+        for idx, raw in enumerate(t_lines):
+            if '"USER_INPUT"' not in raw:
+                continue
+            try:
+                entry = json.loads(raw)
+                if entry.get("type") == "USER_INPUT":
+                    t_user_steps.add(entry.get("step_index", idx))
+            except Exception:
+                pass
+        try:
+            full_ext = extract_file.read_text(encoding="utf-8", errors="replace")
+            sec3 = re.search(r"(?ms)^##\s+3\.\s+All User Turns\b(.*?)(?:^##\s+|\Z)", full_ext)
+            if sec3:
+                ext_user_count = len(re.findall(r"(?m)^###\s+Step\s+", sec3.group(1)))
+                if len(t_user_steps) > ext_user_count:
+                    issues.append(
+                        f"Stale _finalize_extract.md: transcript has {len(t_user_steps)} user turns vs "
+                        f"{ext_user_count} in extract. Re-run extract_session.ps1 before Stage 3."
+                    )
+        except Exception:
+            pass
+    return issues
+
+
+def extract_handoff_caveats(md_text: str, ws_git_states: list, audit_results: dict = None):
+    """Deterministically parse Open Loops and Unverified Claims from the distilled Markdown,
+    plus dirty git file count and auditor minor_suggestions, so caveats are code-computed."""
+    none_re = re.compile(
+        r"^(?:none|no\s+(?:open\s+loops|unresolved|unverified|remaining|empirical)|n/?a)(?:\b|[\s.—:-]|$)",
+        re.I,
+    )
+
+    def parse_section_bullets(heading_re: str):
+        m = re.search(heading_re, md_text)
+        if not m:
+            return []
+        body = m.group(1)
+        items = []
+        for raw_ln in body.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith(("*(", "<!--", ">", "---", "```")):
+                continue
+            # Ignore completed checklist items
+            if re.match(r"^[-*]\s+\[[xX]\]\s*", ln):
+                continue
+            m_bullet = re.match(r"^(?:[-*]|\d+\.)\s+(?:\[\s\]\s*)?(.*)$", ln)
+            if not m_bullet:
+                continue
+            content = m_bullet.group(1).strip()
+            # Strip simple inline markdown wrappers for none-check
+            plain = re.sub(r"[*_`]+", "", content).strip()
+            if not plain or none_re.match(plain):
+                continue
+            items.append(content[:220])
+        return items
+
+    open_loops = parse_section_bullets(r"(?ims)^##\s+Open Loops[^\r\n]*(.*?)(?:^##\s+|\Z)")
+    unverified_claims = parse_section_bullets(r"(?ims)^##\s+Unverified Claims[^\r\n]*(.*?)(?:^##\s+|\Z)")
+    dirty_git_files = sum(int(g.get("dirty_count") or 0) for g in (ws_git_states or []) if isinstance(g, dict))
+
+    minor_suggestions = []
+    if audit_results:
+        for role_key in ("transcript", "cold_reader"):
+            res = audit_results.get(role_key)
+            if isinstance(res, dict):
+                for s in (res.get("minor_suggestions") or []):
+                    if str(s).strip():
+                        minor_suggestions.append(f"[{role_key}] {str(s).strip()}")
+
+    parts = []
+    if open_loops:
+        parts.append(f"{len(open_loops)} open loop{'s' if len(open_loops) != 1 else ''}")
+    if unverified_claims:
+        parts.append(f"{len(unverified_claims)} unverified claim{'s' if len(unverified_claims) != 1 else ''}")
+    if dirty_git_files:
+        parts.append(f"{dirty_git_files} uncommitted git file{'s' if dirty_git_files != 1 else ''}")
+    if minor_suggestions:
+        parts.append(f"{len(minor_suggestions)} minor auditor note{'s' if len(minor_suggestions) != 1 else ''}")
+
+    return {
+        "open_loops_count": len(open_loops),
+        "open_loop_items": open_loops[:8],
+        "unverified_claims_count": len(unverified_claims),
+        "unverified_claim_items": unverified_claims[:8],
+        "dirty_git_files_count": dirty_git_files,
+        "minor_suggestions_count": len(minor_suggestions),
+        "minor_suggestions": minor_suggestions[:10],
+        "caveats_summary": " · ".join(parts),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -473,11 +756,14 @@ if not dry_run:
     if md_p.stat().st_size == 0:
         raise ValueError(f"Distilled Markdown file is empty: {markdown_path}")
 
-if is_inside_dir(md_p, brain_p):
+if is_inside_dir(md_p, brain_p) or is_inside_dir(md_p, brain_p.parent):
     host_blockers.append(
-        f"The distilled Markdown file ({markdown_path}) is saved INSIDE this conversation's own "
-        f"storage ({brain_dir}) and would be lost when the conversation is deleted. Save it elsewhere."
+        f"The distilled Markdown file ({markdown_path}) is saved INSIDE Antigravity's ephemeral conversation "
+        f"storage ({brain_p.parent}) and is at risk of loss when conversations are deleted. Save it elsewhere."
     )
+
+if not dry_run:
+    host_blockers.extend(check_extract_freshness(extract_p, transcript_p, md_p, brain_p))
 
 md_full_text = md_p.read_text(encoding="utf-8") if md_p.is_file() else ""
 # Only strip a trailing audit stamp footer at the very end of the file so inline mentions
@@ -488,6 +774,11 @@ md_sha256 = hashlib.sha256(md_text.encode("utf-8")).hexdigest()[:16] if md_text 
 if md_text:
     host_blockers.extend(scan_potential_secrets(md_text))
 
+referenced_path_checks = (
+    extract_and_check_referenced_paths(md_text, brain_p, workspace_paths) if md_text else []
+)
+git_states = [git_state(ws, md_p) for ws in workspace_paths]
+
 own_assets = scan_dir_assets(brain_p, "this_conversation_storage")
 linked_assets, linked_notes = scan_linked_storage(
     brain_p, transcript_full_p if transcript_full_p.is_file() else transcript_p
@@ -497,13 +788,25 @@ disposable_keys = set()
 disposable_dirs = []
 disposable_hashes = {}
 hash_count = 0
+brain_res = brain_p.resolve() if brain_p.exists() else brain_p
 for f in user_disposable_files:
     raw_f = str(f or "").strip()
     if not raw_f:
         continue
     is_dir_hint = raw_f.endswith(("/", "\\"))
-    fp = pathlib.Path(raw_f.rstrip("/\\"))
+    fp = pathlib.Path(raw_f.rstrip("/\\") or ".")
     resolved_fp = fp if fp.is_absolute() else brain_p / fp
+    try:
+        resolved_norm = resolved_fp.resolve()
+    except Exception:
+        resolved_norm = resolved_fp
+    # Guard: never allow "." or brain_dir (or any parent above it) to silently wipe the entire inventory
+    if resolved_norm == brain_res or is_inside_dir(brain_res, resolved_norm):
+        host_blockers.append(
+            f"Rejected overly broad user_disposable_files entry ({raw_f!r}): cannot mark the entire "
+            f"conversation storage directory disposable. Specify individual files or subfolders like 'scratch/' or '.user_uploaded/'."
+        )
+        continue
     if is_dir_hint or resolved_fp.is_dir():
         disposable_dirs.append(resolved_fp)
         if resolved_fp.is_dir():
@@ -522,28 +825,59 @@ for f in user_disposable_files:
                 disposable_hashes[fh] = str(resolved_fp)
                 hash_count += 1
 
-storage_inventory, acknowledged_disposable = [], []
+# Hash existing durable files referenced in the Markdown so brain/upload files that already
+# have an exact byte-for-byte durable copy on disk are never flagged as stranded.
+durable_file_hashes = {}
+durable_hash_count = 0
+for rp in referenced_path_checks:
+    if durable_hash_count >= 200:
+        break
+    if not rp.get("exists") or rp.get("is_dir") or rp.get("inside_ephemeral_conversation_storage"):
+        continue
+    dp = pathlib.Path(rp["path"])
+    if is_inside_dir(dp, brain_p.parent):
+        continue
+    dh = file_sha256(dp)
+    if dh:
+        durable_file_hashes[dh] = str(dp)
+        durable_hash_count += 1
+
+storage_inventory, acknowledged_disposable, verified_durable_copies, ignored_junk_files = [], [], [], []
 for a in own_assets + linked_assets:
     full_p = pathlib.Path(a["full_path"])
     if norm(full_p) in disposable_keys or any(is_inside_dir(full_p, dd) for dd in disposable_dirs):
         acknowledged_disposable.append(a)
         continue
-    if disposable_hashes and a["location"] != "this_conversation_storage":
+    if is_obviously_useless_junk(a):
+        ignored_junk_files.append(a)
+        continue
+    ah = None
+    if disposable_hashes and a["location"] not in ("this_conversation_storage", "conversation_scratch", "user_uploaded_attachment"):
         ah = file_sha256(full_p)
         if ah and ah in disposable_hashes:
             deduped = dict(a)
             deduped["deduped_from_disposable"] = disposable_hashes[ah]
             acknowledged_disposable.append(deduped)
             continue
+    if durable_file_hashes:
+        if ah is None:
+            ah = file_sha256(full_p)
+        if ah and ah in durable_file_hashes:
+            copied = dict(a)
+            copied["durable_copy_path"] = durable_file_hashes[ah]
+            verified_durable_copies.append(copied)
+            continue
     storage_inventory.append(a)
+
+# Non-scratch assets (top-level artifacts, .user_uploaded/, linked subagent deliverables, temp_media_storage)
+# cannot be silently waived away by LLM "triviality" judgment once junk + durable copies + approved disposables are removed.
+protected_non_scratch_assets = [
+    a for a in storage_inventory if a.get("location") != "conversation_scratch"
+]
 
 prompt_storage_inventory = compact_storage_for_prompt(storage_inventory)
 prompt_acknowledged_disposable = compact_storage_for_prompt(acknowledged_disposable)
-
-referenced_path_checks = (
-    extract_and_check_referenced_paths(md_text, brain_p, workspace_paths) if md_text else []
-)
-git_states = [git_state(ws, md_p) for ws in workspace_paths]
+prompt_verified_durable_copies = compact_storage_for_prompt(verified_durable_copies)
 
 staged_md_path = brain_p / "scratch" / "_finalize_audit_target.md"
 
@@ -554,6 +888,7 @@ TRANSCRIPT_AUDITOR_SCHEMA = {
         "blocking_omissions",
         "unverified_or_exaggerated_claims",
         "open_loop_gaps",
+        "unapproved_disposables",
         "minor_suggestions",
         "audit_summary",
     ],
@@ -562,6 +897,7 @@ TRANSCRIPT_AUDITOR_SCHEMA = {
         "blocking_omissions": {"type": "array", "items": {"type": "string"}},
         "unverified_or_exaggerated_claims": {"type": "array", "items": {"type": "string"}},
         "open_loop_gaps": {"type": "array", "items": {"type": "string"}},
+        "unapproved_disposables": {"type": "array", "items": {"type": "string"}},
         "minor_suggestions": {"type": "array", "items": {"type": "string"}},
         "audit_summary": {"type": "string"},
     },
@@ -600,7 +936,8 @@ COMMON_RULES = """- Start from the presumption that the conversation is **NOT SA
 
 
 def build_transcript_prompt(audit_md_read_path: str):
-    return f"""You are an independent, skeptical **Transcript Fidelity & Omission Auditor** (Round {round_num}).
+    disp_json = json.dumps(user_disposable_files, ensure_ascii=False)
+    return f"""You are an independent, skeptical **Transcript Fidelity & Omission Auditor**.
 You have ZERO prior memory of this conversation. Your job is to eliminate false confidence before the user deletes the chat.
 
 RULES:
@@ -618,27 +955,40 @@ User-accepted open loops from the Stage 1 checkpoint:
 </USER_ACCEPTED_OPEN_LOOPS>
 (Accepted open loops must still be clearly documented in the Markdown, or flag them in `open_loop_gaps`.)
 
+Files/folders claimed by the main agent to be user-approved disposable at Stage 1:
+<USER_DISPOSABLE_FILES>
+{disp_json}
+</USER_DISPOSABLE_FILES>
+(Verify against the user's actual Stage 1 reply in `_finalize_extract.md` that the user genuinely approved discarding each listed file/folder—do NOT treat a vague go-ahead as blanket approval to discard `.user_uploaded/` or top-level artifacts unless the Stage 1 prompt explicitly asked about them and the user agreed.)
+
 HUNT FOR:
 1. `blocking_omissions`: any meaningful user request, preference, constraint, decision, rejected alternative + rationale, pivot, valuable meta-commentary, error/pitfall, side-thread, or exact non-reconstructible value (command, path, ID, URL, config, quote) present in the session but missing, distorted, softened, or over-compressed in the Markdown.
 2. `unverified_or_exaggerated_claims`: anything the Markdown presents as verified/completed/proven that the transcript does not back up, including checks run before a later edit and not re-run, non-zero command exits glossed over, or assumptions framed as facts.
 3. `open_loop_gaps`: any user ask, question, rough edge, or follow-up that was neither completed nor captured in Open Loops.
-4. `minor_suggestions`: non-blocking polish only.
+4. `unapproved_disposables`: any file/folder in `<USER_DISPOSABLE_FILES>` that the user did NOT actually approve as disposable in Stage 1 (leave empty if `<USER_DISPOSABLE_FILES>` is empty or every entry was clearly approved).
+5. `minor_suggestions`: non-blocking polish only.
 
-VERDICT: `safe_to_delete` may be `true` ONLY IF lists 1-3 are all empty. Call `finish` with the exact JSON schema."""
+VERDICT: `safe_to_delete` may be `true` ONLY IF lists 1-4 are all empty. Call `finish` with the exact JSON schema."""
 
 
 def build_cold_reader_prompt(audit_md_read_path: str):
     ws_text = ", ".join(workspace_paths) if workspace_paths else "None (non-workspace conversation)"
+    durable_copy_block = ""
+    if prompt_verified_durable_copies:
+        durable_copy_block = (
+            f"\nE. Brain/upload files already SHA-256-verified to have byte-identical durable copies on disk (do NOT flag these as stranded):\n"
+            f"```json\n{json.dumps(prompt_verified_durable_copies, separators=(',', ':'), ensure_ascii=False)}\n```\n"
+        )
     notes_block = ""
     if linked_notes:
         notes_lines = "\n".join(f"- {n}" for n in linked_notes[:20])
-        notes_block = f"\nE. Linked-storage notes (skipped older chats, internal audit subagents, or independent peer @[Side question] chats — NOT stranded children of this chat):\n{notes_lines}\n"
-    return f"""You are an independent, skeptical **Cold-Reader, Reality & Asset Auditor** (Round {round_num}).
+        notes_block = f"\nF. Linked-storage notes (warnings first, then skipped older chats, internal audit subagents, or independent peer @[Side question] chats — NOT stranded children of this chat):\n{notes_lines}\n"
+    return f"""You are an independent, skeptical **Cold-Reader, Reality & Asset Auditor**.
 You are a brand-new AI (and human) who will receive ONLY the distilled Markdown file tomorrow, after the chat has been permanently deleted.
 
 RULES:
 {COMMON_RULES}
-- Do NOT read `transcript.jsonl`, `transcript_full.jsonl`, `_finalize_extract.md`, or raw files inside `.user_uploaded/` (the Transcript Fidelity Auditor verifies source fidelity; judge the Markdown completely cold against Host-Verified Disk Facts A–D).
+- Do NOT read `transcript.jsonl`, `transcript_full.jsonl`, `_finalize_extract.md`, or raw files inside `.user_uploaded/` (the Transcript Fidelity Auditor verifies source fidelity; judge the Markdown completely cold against Host-Verified Disk Facts A–F).
 
 READ COMPLETELY: staged copy of the distilled Markdown file (real durable path: `{markdown_path}`, sha256 prefix: `{md_sha256}`): `{audit_md_read_path}`
 Active workspace(s): {ws_text}
@@ -649,25 +999,25 @@ A. Absolute and workspace-relative paths referenced in the Markdown and whether 
 ```json
 {json.dumps(referenced_path_checks, separators=(",", ":"), ensure_ascii=False)}
 ```
-B. Files at risk when the conversation is deleted. `this_conversation_storage` = files saved in this chat's folder; `user_uploaded_attachment` / `user_uploaded_attachment_image_batch` = files/images the user pasted into chat (large image batches are grouped by folder); `linked_child_conversation:<id>` = files made by real subagents/workflow agents this chat launched (assume they may be deleted along with it); `temp_media_storage` = user-uploaded media referenced in the chat:
+B. Files at risk when the conversation is deleted (0-byte/OS/scratch-cache junk and SHA-256-verified durable copies are already excluded). `this_conversation_storage` = top-level artifacts saved in this chat's folder; `conversation_scratch` = files in `scratch/`; `user_uploaded_attachment` / `user_uploaded_attachment_image_batch` = files/images the user pasted into chat (large image batches are grouped by folder); `linked_child_conversation:<id>` / `linked_grandchild_conversation:<id>` = files made by real subagents/workflow agents this chat launched (assume they may be deleted along with it); `temp_media_storage` = user-uploaded media referenced in the chat:
 ```json
 {json.dumps(prompt_storage_inventory, separators=(",", ":"), ensure_ascii=False)}
 ```
-C. Files the user explicitly declared disposable at the Stage 1 checkpoint (do NOT flag these):
+C. Files the user explicitly declared disposable at the Stage 1 checkpoint (verified separately by the Transcript Auditor; do NOT flag these):
 ```json
 {json.dumps(prompt_acknowledged_disposable, separators=(",", ":"), ensure_ascii=False)}
 ```
-D. Workspace git state (the finalized Markdown's own untracked entry is already excluded):
+D. Workspace git state and diff stats (the finalized Markdown's own untracked entry is already excluded):
 ```json
 {json.dumps(git_states, separators=(",", ":"), ensure_ascii=False)}
 ```
-{notes_block}
+{durable_copy_block}{notes_block}
 AUDIT:
 1. `cold_reader_gaps`: Does the top give a clear 10-second human glance (without burying it under huge raw filename dumps)? Does "For a Future AI Picking This Up" separate what can be trusted directly from what must be re-verified? Any undefined references ("the script", "that issue"), missing rationale, or ambiguous next steps that would mislead or stall a fresh AI?
 2. `reverification_gaps`: Every empirical claim under Verified Facts needs concrete observed evidence AND an actionable "How to Re-Verify" step (exact command, file+lines, URL/source, or check). Flag unverified assumptions disguised as verified facts.
-3. `disk_mismatches`: From fact A, flag referenced files claimed as durable that don't exist or sit inside conversation storage. From fact D, remember that uncommitted changes stay on disk when the chat is deleted, so they are NOT lost. Flag them only if the Markdown contradicts them or omits meaningful ones that a future AI would need to know about.
-4. `unlisted_stranded_assets`: From fact B, flag each NON-TRIVIAL file or grouped `user_uploaded_attachment_image_batch` (reports, plans, images, code, data, notes—not empty files or throwaway probe scripts; when unsure, flag it) that has no durable copy on disk AND is **missing** from the Markdown's "Still inside this conversation" section (accept either exact paths there OR a clear grouped folder+count summary there pointing to an `## Appendix: Ephemeral File Inventory` at the bottom). For grouped image batches, flag as ONE concise entry (folder + count) rather than listing every filename. This is a Markdown omission blocker.
-5. `assets_requiring_download`: From fact B, list EVERY NON-TRIVIAL file or grouped `user_uploaded_attachment_image_batch` that still has no durable copy on disk and would be lost if the chat is deleted RIGHT NOW—**INCLUDING** items already properly listed in "Still inside this conversation". For grouped image batches (or >10 files in one folder), emit ONE concise grouped entry (folder + count + summary) rather than echoing dozens of individual filenames. Leave empty ONLY if zero non-trivial files need to be downloaded/copied before deletion.
+3. `disk_mismatches`: From fact A, flag referenced files claimed as durable that don't exist or sit inside conversation storage. From fact D (including `diff_stat`), remember that uncommitted changes stay on disk when the chat is deleted, so they are NOT lost—flag them only if the Markdown contradicts them or omits meaningful ones that a future AI would need to know about.
+4. `unlisted_stranded_assets`: From fact B, flag each non-junk file or grouped `user_uploaded_attachment_image_batch` (EVERY top-level artifact, `.user_uploaded/` file, linked subagent deliverable, or `temp_media_storage` file, PLUS any substantive non-throwaway file in `conversation_scratch`) that is **missing** from the Markdown's "Still inside this conversation" section (accept either exact paths there OR a clear grouped folder+count summary there pointing to an `## Appendix: Ephemeral File Inventory` at the bottom). For grouped image batches, flag as ONE concise entry (folder + count) rather than listing every filename. This is a Markdown omission blocker.
+5. `assets_requiring_download`: From fact B, list EVERY non-junk file or grouped `user_uploaded_attachment_image_batch` that still has no durable copy on disk and would be lost if the chat is deleted RIGHT NOW—**INCLUDING** items already properly listed in "Still inside this conversation". You may disregard obviously throwaway probe scripts inside `conversation_scratch`, but do NOT disregard top-level artifacts, `.user_uploaded/` attachments, linked subagent deliverables, or `temp_media_storage` files. For grouped image batches (or >10 files in one folder), emit ONE concise grouped entry (folder + count + summary) rather than echoing dozens of individual filenames. Leave empty ONLY if zero non-junk files need to be downloaded/copied before deletion.
 6. `minor_suggestions`: non-blocking polish only.
 
 VERDICT: `safe_to_delete` may be `true` ONLY IF lists 1-5 are all empty. Call `finish` with the exact JSON schema."""
@@ -701,15 +1051,21 @@ async def run_audits(scope, audit_md_read_path: str):
     return {pair[0]: res for pair, res in zip(tasks, results_list)}
 
 
-def compute_verdict_summary(audit_results: dict, base_host_blockers: list):
-    """Deterministically enforce verdict_ceiling from auditor schemas + host blockers."""
+def compute_verdict_summary(
+    audit_results: dict,
+    base_host_blockers: list,
+    protected_assets: list = None,
+    handoff_caveats: dict = None,
+):
+    """Deterministically enforce verdict_ceiling and verdict_display from auditor schemas,
+    host blockers, protected non-scratch assets, and handoff caveats."""
     local_host_blockers = list(base_host_blockers)
     both_auditors_ran = set(audit_results.keys()) == {"transcript", "cold_reader"}
     transcript_blockers, cold_reader_blockers, assets_to_download = [], [], []
 
     t_res = audit_results.get("transcript")
     if t_res is not None:
-        for k in ("blocking_omissions", "unverified_or_exaggerated_claims", "open_loop_gaps"):
+        for k in ("blocking_omissions", "unverified_or_exaggerated_claims", "open_loop_gaps", "unapproved_disposables"):
             transcript_blockers.extend(t_res.get(k) or [])
         if transcript_blockers:
             t_res["safe_to_delete"] = False
@@ -721,6 +1077,32 @@ def compute_verdict_summary(audit_results: dict, base_host_blockers: list):
         assets_to_download.extend(c_res.get("assets_requiring_download") or [])
         if cold_reader_blockers or assets_to_download:
             c_res["safe_to_delete"] = False
+
+    # Deterministic floor for protected non-scratch assets (artifacts, .user_uploaded/, linked children,
+    # temp_media_storage) that were neither marked disposable by the user nor SHA-256-matched to a durable copy.
+    host_protected_assets = []
+    if protected_assets:
+        existing_dl_blob = "\n".join(str(x) for x in assets_to_download).lower()
+        comp_protected = compact_storage_for_prompt(protected_assets)
+        for item in comp_protected:
+            if item.get("location") == "user_uploaded_attachment_image_batch":
+                dir_str = str(item.get("directory") or "").lower()
+                if dir_str and dir_str not in existing_dl_blob and ".user_uploaded" not in existing_dl_blob:
+                    host_protected_assets.append(
+                        f"{item['image_count']} uploaded image(s) in {item['directory']} (not approved disposable or verified copied)"
+                    )
+            else:
+                fp_str = str(item.get("full_path") or "")
+                rel_str = str(item.get("relative_path") or "")
+                fname = pathlib.Path(fp_str).name.lower() if fp_str else rel_str.lower()
+                if fname and fname not in existing_dl_blob and rel_str.lower() not in existing_dl_blob:
+                    host_protected_assets.append(
+                        f"{item['location']}: {fp_str} ({item.get('size_bytes', 0)} B; not approved disposable or verified copied)"
+                    )
+        if host_protected_assets:
+            assets_to_download.extend(host_protected_assets)
+            if c_res is not None:
+                c_res["safe_to_delete"] = False
 
     if not both_auditors_ran:
         local_host_blockers.append(
@@ -739,14 +1121,26 @@ def compute_verdict_summary(audit_results: dict, base_host_blockers: list):
     else:
         verdict_ceiling = "NOT_SAFE_TO_DELETE"
 
+    caveats = handoff_caveats or {}
+    has_open_items = bool(caveats.get("open_loops_count") or caveats.get("unverified_claims_count"))
+    if verdict_ceiling == "SAFE_TO_DELETE":
+        verdict_display = "SAFE TO DELETE (OPEN ITEMS RECORDED)" if has_open_items else "SAFE TO DELETE"
+    elif verdict_ceiling == "SAFE_AFTER_SAVING_ASSETS":
+        verdict_display = "SAFE TO DELETE ONLY AFTER DOWNLOADING/SAVING LISTED ITEMS"
+    else:
+        verdict_display = "NOT SAFE TO DELETE"
+
     return {
         "verdict_ceiling": verdict_ceiling,
+        "verdict_display": verdict_display,
         "audit_incomplete": not both_auditors_ran,
         "host_blockers": local_host_blockers,
+        "host_protected_assets": host_protected_assets,
         "blocking_count": len(all_hard_blockers),
         "unlisted_stranded_assets_count": len(c_res.get("unlisted_stranded_assets") or []) if c_res else 0,
         "assets_requiring_download_count": len(assets_to_download),
         "stranded_assets_count": len(assets_to_download),
+        "handoff_caveats": caveats,
         "auditors": audit_results,
     }
 
@@ -757,7 +1151,10 @@ common_report = {
     "markdown_sha256": md_sha256,
     "auditor_model": auditor_model,
     "storage_inventory": storage_inventory,
+    "protected_non_scratch_assets_count": len(protected_non_scratch_assets),
     "acknowledged_disposable": acknowledged_disposable,
+    "verified_durable_copies": verified_durable_copies,
+    "ignored_junk_files_count": len(ignored_junk_files),
     "linked_storage_notes": linked_notes,
     "git_states": git_states,
     "referenced_paths": referenced_path_checks,
@@ -768,8 +1165,9 @@ if dry_run:
         "dry_run": True,
         "requested_auditors": requested_auditors,
         "markdown_exists": md_p.exists(),
-        "markdown_inside_conversation_storage": is_inside_dir(md_p, brain_p),
+        "markdown_inside_conversation_storage": is_inside_dir(md_p, brain_p) or is_inside_dir(md_p, brain_p.parent),
         "host_blockers": host_blockers,
+        "handoff_caveats": extract_handoff_caveats(md_text, git_states),
         "prompt_lengths": {
             "transcript": len(build_transcript_prompt(str(staged_md_path))),
             "cold_reader": len(build_cold_reader_prompt(str(staged_md_path))),
@@ -789,6 +1187,7 @@ else:
     except BudgetExceeded as exc:
         print(json.dumps({
             "verdict_ceiling": "NOT_SAFE_TO_DELETE",
+            "verdict_display": "NOT SAFE TO DELETE",
             "audit_incomplete": True,
             "audit_error": f"BudgetExceeded: {exc}",
             "host_blockers": host_blockers,
@@ -799,6 +1198,7 @@ else:
     except Exception as exc:
         print(json.dumps({
             "verdict_ceiling": "NOT_SAFE_TO_DELETE",
+            "verdict_display": "NOT SAFE TO DELETE",
             "audit_incomplete": True,
             "audit_error": f"{type(exc).__name__}: {exc}",
             "host_blockers": host_blockers,
@@ -814,7 +1214,13 @@ else:
             pass
 
     if audit_results is not None:
-        summary = compute_verdict_summary(audit_results, host_blockers)
+        caveats = extract_handoff_caveats(md_text, git_states, audit_results)
+        summary = compute_verdict_summary(
+            audit_results,
+            host_blockers,
+            protected_assets=protected_non_scratch_assets,
+            handoff_caveats=caveats,
+        )
         print(json.dumps({
             **summary,
             **common_report,
