@@ -93,6 +93,7 @@ with tempfile.TemporaryDirectory() as td:
     parent = brain_root / "11111111-1111-1111-1111-111111111111"
     auditor = brain_root / "22222222-2222-2222-2222-222222222222"
     peer = brain_root / "33333333-3333-3333-3333-333333333333"
+    mention_peer = brain_root / "66666666-6666-6666-6666-666666666666"
     real_child = brain_root / "44444444-4444-4444-4444-444444444444"
     grandchild = brain_root / "55555555-5555-5555-5555-555555555555"
     desktop_dir = root / "desktop"
@@ -107,6 +108,8 @@ with tempfile.TemporaryDirectory() as td:
         auditor / ".tempmediaStorage",
         peer / ".system_generated" / "logs",
         peer / ".user_uploaded",
+        mention_peer / ".system_generated" / "logs",
+        mention_peer / ".user_uploaded",
         real_child / ".system_generated" / "logs",
         real_child / ".tempmediaStorage",
         grandchild / ".system_generated" / "logs",
@@ -137,6 +140,12 @@ with tempfile.TemporaryDirectory() as td:
     )
     (peer / ".user_uploaded" / "peer.png").write_bytes(b"peer")
 
+    (mention_peer / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>other chat</USER_REQUEST>"}),
+        encoding="utf-8",
+    )
+    (mention_peer / ".user_uploaded" / "mention_peer.png").write_bytes(b"peer2")
+
     (real_child / ".system_generated" / "logs" / "transcript.jsonl").write_text(
         json.dumps({"content": f'Generate diagram; spawned conversationId: "{grandchild.name}"'}),
         encoding="utf-8",
@@ -157,6 +166,7 @@ with tempfile.TemporaryDirectory() as td:
     tfile = parent / ".system_generated" / "logs" / "transcript.jsonl"
     tfile.write_text("\n".join([
         f"@[Side question (conversation {peer.name}): Side Topic]",
+        f'@[conversation:"Other Chat"] is a [Conversation]:\nConversation ID: {mention_peer.name}, Title: Other Chat',
         f"[agent:research] Cold-Reader & Reality Auditor (R1): done ({auditor.name})",
         f'conversationId: "{real_child.name}"',
         r"tempmediaStorage\n .tempmediaStorage/ignored.png tempmediaStorage/uploaded_copy.png tempmediaStorage/unique_media.png tempmediaStorage/My Shot (1).png",
@@ -184,9 +194,10 @@ with tempfile.TemporaryDirectory() as td:
         ("temp_media_storage", "uploaded_copy.png"),
     ], f"Unexpected linked assets: {linked_pairs} | notes={notes}"
     assert any(auditor.name in n and "internal /finalize" in n for n in notes)
-    assert any(peer.name in n and "peer side-question" in n for n in notes)
+    assert any(peer.name in n and "independent peer" in n for n in notes)
+    assert any(mention_peer.name in n and "independent peer" in n for n in notes)
 
-    # Durable path prioritization + workspace root/spaced paths + CLI skip
+    # Durable path prioritization + workspace root/spaced paths + OS junk/.gitignore & CLI skip
     (ws / "README.md").write_text("# readme", encoding="utf-8")
     (ws / "docs" / "real.md").write_text("# ok", encoding="utf-8")
     (ws / "docs" / "My Report (v2).md").write_text("# ok2", encoding="utf-8")
@@ -201,6 +212,7 @@ with tempfile.TemporaryDirectory() as td:
             "- `docs/real.md`",
             "- `docs/My Report (v2).md`",
             "- `docs/missing.md`",
+            "- `.gitignore` ignores `Thumbs.db`, `desktop.ini`, `.DS_Store`",
             "- `pwsh.exe -NoProfile -File extract.ps1`",
         ]
     )
@@ -211,6 +223,7 @@ with tempfile.TemporaryDirectory() as td:
     assert ref_by_path.get("My Report (v2).md") is True, f"Spaced relative path not checked: {ref_checks}"
     assert ref_by_path.get("real.md") is True
     assert ref_by_path.get("missing.md") is False
+    assert "Thumbs.db" not in ref_by_path and "desktop.ini" not in ref_by_path and ".DS_Store" not in ref_by_path
     assert not any("pwsh.exe" in r["path"] for r in ref_checks)
 
     # Extract freshness check (clean Stage 2/3 activity vs stale user/code/command activity)
@@ -281,6 +294,8 @@ md_open = (
 cav_open = ns["extract_handoff_caveats"](md_open, [{"dirty_count": 2}], {"transcript": {"minor_suggestions": ["Tighten wording"]}})
 assert cav_open["open_loops_count"] == 2 and cav_open["unverified_claims_count"] == 1
 assert cav_open["dirty_git_files_count"] == 2 and cav_open["minor_suggestions_count"] == 1
+assert "minor auditor" not in cav_open["caveats_summary"], f"Minor notes leaked into top caveats_summary: {cav_open['caveats_summary']}"
+assert cav_open["caveats_summary"] == "2 open loops · 1 unverified claim · 2 uncommitted git files"
 
 clean_t = {"safe_to_delete": True, "blocking_omissions": [], "unverified_or_exaggerated_claims": [], "open_loop_gaps": [], "unapproved_disposables": []}
 clean_c = {"safe_to_delete": True, "cold_reader_gaps": [], "reverification_gaps": [], "disk_mismatches": [], "unlisted_stranded_assets": [], "assets_requiring_download": []}

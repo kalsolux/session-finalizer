@@ -2,6 +2,20 @@
 
 All notable changes to **`session-finalizer`** (`/finalize`) are documented in this file.
 
+## [0.4.0] - 2026-12-26
+*Live active-workspace & multi-chat friction polish.*
+
+### Fixed
+- **Eliminated hair-trigger `/finalize` launches on casual triage questions (`SKILL.md`):** Tightened the skill `description` to trigger only on `/finalize` or explicit requests to distill/archive/audit the session—explicitly excluding quick `"safe to delete?"` / `"worth finalizing?"` questions. Stage 1 now also recommends skipping Stages 2–3 when a lightweight chat already lives durably on disk.
+- **Full `<guid>/task-<N>` background task & fired one-shot timer resolution (`extract_session.ps1`):** Added `/` to the `Task id` notification pattern (fixing a bug where real `<guid>/task-<N>` IDs never matched), added `sender=<guid>/task-<N>` detection for fired one-shot `schedule` timers while preserving active recurring `Cron:` tasks, and labeled the currently executing `extract_session.ps1` call cleanly instead of `in-progress/unknown`.
+- **Separated `@[conversation:...]` and independent `USER_EXPLICIT` peer chats from subagent children (`extract_session.ps1`, `audit_workflow.py`):** Chats created after the current session and referenced via `@[conversation:...]` or `ConversationService` (starting with `USER_EXPLICIT`/`USER_INPUT` and not launched as subagents) are now skipped into `linked_storage_notes` rather than misclassified as stranded subagent children.
+- **Disk-verified `tempmediaStorage` filtering in Stage 1 (`extract_session.ps1`):** When `tempmediaStorage` is readable on disk, regex matches that don't actually exist on disk (e.g., synthetic paths discussed in prose/tests) are no longer surfaced as stranded media in Stage 1.
+- **Cleaner Deliverables path checks & UTF-8 git paths (`audit_workflow.py`):** Skipped OS junk names (`.DS_Store`, `Thumbs.db`, `desktop.ini`) in bare Deliverables path checks (preventing `.gitignore` examples from showing `exists: false`) and added `-c core.quotepath=false` to `git_state()`.
+
+### Improved
+- **De-noised caveat strip & leaner auditor `minor_suggestions` (`audit_workflow.py`):** Removed `"N minor auditor notes"` from the top `caveats_summary` banner (keeping it strictly to `open loops · unverified claims · uncommitted git files`) and capped `minor_suggestions` guidance at 3 genuinely helpful items to reduce micro-nit padding.
+- **Workspace `AGENTS.md` / Obsidian vault harmony (`SKILL.md`, `output-template.md`, `README.md`):** Respects workspace `AGENTS.md` save paths and frontmatter schemas (using `session_status:` instead of `status:` when a vault reserves `status` for projects), and added a brief *"When to Use (and Skip) `/finalize`"* guide to `README.md`.
+
 ## [0.3.0] - 2026-12-25
 *Anti-autopilot trust audit & blind-spot hardening.*
 

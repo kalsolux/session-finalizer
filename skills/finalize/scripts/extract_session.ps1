@@ -201,7 +201,7 @@ function Register-TaskResolution {
 function Inspect-TaskNotifications {
     param([string]$Text, [int]$LineNum, [int]$StepIdx)
     if ([string]::IsNullOrEmpty($Text)) { return }
-    foreach ($m in [regex]::Matches($Text, 'Task id ["\\]*([A-Za-z0-9_.:-]+)["\\]*\s+(finished|failed|timed out|errored|cancelled|canceled|killed|stopped)', 'IgnoreCase')) {
+    foreach ($m in [regex]::Matches($Text, 'Task id ["\\]*([A-Za-z0-9_.:/-]+)["\\]*\s+(finished|failed|timed out|errored|cancelled|canceled|killed|stopped)', 'IgnoreCase')) {
         $tid = $m.Groups[1].Value.TrimEnd('"', '\', '.', ',', ';')
         $verb = $m.Groups[2].Value.ToLowerInvariant()
         if ($verb -in @("failed", "timed out", "errored") -or (Test-TaskFailureText $Text)) {
@@ -212,8 +212,17 @@ function Inspect-TaskNotifications {
             Register-TaskResolution $tid "succeeded" (Clean-SingleLinePreview $Text 240) $LineNum $StepIdx
         }
     }
-    # Catch manage_task / timer status outputs (e.g., task-126 ... status: DONE / killed / completed)
-    foreach ($m in [regex]::Matches($Text, '(?im)\b(task-[A-Za-z0-9_-]+)\b[^\r\n]{0,140}\b(?:status\s*[:=]\s*(DONE|COMPLETED|KILLED|CANCELLED|CANCELED|FAILED|ERROR)|(killed|cancelled|canceled|completed|finished))\b')) {
+    # Catch fired one-shot schedule timers / task notifications delivered as sender=<guid>/task-<N> or sender=task-<N>
+    foreach ($m in [regex]::Matches($Text, '(?i)\bsender=((?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/)?task-[A-Za-z0-9_-]+)\b')) {
+        $tid = $m.Groups[1].Value.TrimEnd('"', '\', '.', ',', ';')
+        if (Test-TaskFailureText $Text) {
+            Register-TaskResolution $tid "failed" (Clean-SingleLinePreview $Text 320) $LineNum $StepIdx
+        } else {
+            Register-TaskResolution $tid "fired" (Clean-SingleLinePreview $Text 240) $LineNum $StepIdx
+        }
+    }
+    # Catch manage_task / timer status outputs (e.g., task-126 or <guid>/task-126 ... status: DONE / killed / completed)
+    foreach ($m in [regex]::Matches($Text, '(?im)\b((?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/)?task-[A-Za-z0-9_-]+)\b[^\r\n]{0,140}\b(?:status\s*[:=]\s*(DONE|COMPLETED|KILLED|CANCELLED|CANCELED|FAILED|ERROR)|(killed|cancelled|canceled|completed|finished))\b')) {
         $tid = $m.Groups[1].Value
         $st = if ($m.Groups[2].Success) { $m.Groups[2].Value.ToUpperInvariant() } else { $m.Groups[3].Value.ToUpperInvariant() }
         if ($st -in @("FAILED", "ERROR") -or (Test-TaskFailureText $Text)) {
@@ -419,6 +428,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                         step_index = $stepIdx
                         tool = $tName
                         detail = $desc
+                        is_cron = ($tName -eq "schedule" -and -not [string]::IsNullOrWhiteSpace($cron))
                         outcome = "unknown"
                         task_id = $null
                         result_preview = ""
@@ -658,7 +668,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
 # Only inspect system/tool/non-explicit-user steps so chat prose mentioning "task-XX" cannot spoof resolutions.
 for ($k = 0; $k -lt $lines.Count; $k++) {
     $raw = $lines[$k]
-    if ($raw -match 'Task id \\"([^\\"]+)\\"' -or $raw -match '\btask-[A-Za-z0-9_-]+\b') {
+    if ($raw -match 'Task id \\"([^\\"]+)\\"' -or $raw -match '\btask-[A-Za-z0-9_-]+\b' -or $raw -match 'sender=') {
         try {
             $tmpObj = $raw | ConvertFrom-Json -Depth 10
             $tmpType = [string]$tmpObj.type
@@ -671,6 +681,12 @@ for ($k = 0; $k -lt $lines.Count; $k++) {
         } catch {
             # Ignore malformed lines here (already flagged in main loop)
         }
+    }
+}
+
+foreach ($c in $commandsRun) {
+    if ($c.exit_info -eq "in-progress/unknown" -and $c.command -match 'extract_session\.ps1') {
+        $c.exit_info = "self-extraction (current step)"
     }
 }
 
@@ -710,6 +726,8 @@ foreach ($sw in $subagentsAndWorkflows) {
             })
         } elseif ($res.state -eq "stopped") {
             $sw.outcome = "backgrounded, stopped/killed later"
+        } elseif ($res.state -eq "fired") {
+            $sw.outcome = if ($sw.is_cron) { "cron triggered (still active unless cancelled)" } else { "timer fired later" }
         } else {
             $sw.outcome = "backgrounded, finished later"
         }
@@ -729,9 +747,11 @@ foreach ($tid in $taskResolutions.Keys) {
     }
 }
 $resolvedProblems = @($problemSteps | Where-Object {
+    $isCronProblem = ($_.detail -match 'Cron scheduled|Task Description:\s*Cron:')
+    $okStates = if ($isCronProblem) { @("succeeded", "stopped") } else { @("succeeded", "stopped", "fired") }
     $_.status -eq "RUNNING" -and (
-        ($_.detail -match 'task id:\s*(\S+)' -and $taskResolutions.ContainsKey($Matches[1].TrimEnd('.', ',', ';')) -and $taskResolutions[$Matches[1].TrimEnd('.', ',', ';')].state -in @("succeeded", "stopped")) -or
-        ($_.detail -match '\b(task-[A-Za-z0-9_-]+)\b' -and $taskResolutions.ContainsKey($Matches[1]) -and $taskResolutions[$Matches[1]].state -in @("succeeded", "stopped"))
+        ($_.detail -match 'task id:\s*(\S+)' -and $taskResolutions.ContainsKey($Matches[1].TrimEnd('.', ',', ';')) -and $taskResolutions[$Matches[1].TrimEnd('.', ',', ';')].state -in $okStates) -or
+        ($_.detail -match '\b(task-[A-Za-z0-9_-]+)\b' -and $taskResolutions.ContainsKey($Matches[1]) -and $taskResolutions[$Matches[1]].state -in $okStates)
     )
 })
 foreach ($rp in $resolvedProblems) { [void]$problemSteps.Remove($rp) }
@@ -753,6 +773,12 @@ foreach ($m in [regex]::Matches($rawAllLower, $guidPattern)) {
 }
 $sideQuestionIds = @{}
 foreach ($m in [regex]::Matches($rawAllLower, "@\[side question \(conversation ($guidPattern)\)")) {
+    $sideQuestionIds[$m.Groups[1].Value] = $true
+}
+foreach ($m in [regex]::Matches($rawAllLower, "is a \[conversation\]:(?:\\n|\s)+conversation id:\s*($guidPattern)")) {
+    $sideQuestionIds[$m.Groups[1].Value] = $true
+}
+foreach ($m in [regex]::Matches($rawAllLower, '"rootconversationid"\s*:\s*"(' + $guidPattern + ')"')) {
     $sideQuestionIds[$m.Groups[1].Value] = $true
 }
 $launchedChildIds = @{}
@@ -777,17 +803,20 @@ foreach ($gid in $guidSet.Keys) {
         $created = (Get-Item -LiteralPath $cdir).CreationTimeUtc
         if ($created -ge $parentCreated) {
             $isFinalizeChild = $false
+            $isIndependentUserChat = $false
             try {
                 $ct = Join-Path $cdir ".system_generated\logs\transcript.jsonl"
                 if (Test-Path -LiteralPath $ct) {
                     $firstLine = Get-Content -LiteralPath $ct -TotalCount 1 -ErrorAction Stop
                     if ($firstLine -match 'Transcript Fidelity & Omission Auditor|Cold-Reader, Reality & Asset Auditor|FINALIZE_INTERNAL_AUDITOR') {
                         $isFinalizeChild = $true
+                    } elseif ($firstLine -match '"source"\s*:\s*"USER_EXPLICIT"' -and $firstLine -match '"type"\s*:\s*"USER_INPUT"') {
+                        $isIndependentUserChat = $true
                     }
                 }
             } catch { }
             if ($isFinalizeChild) { continue }
-            if ($sideQuestionIds.ContainsKey($gid) -and -not $launchedChildIds.ContainsKey($gid)) {
+            if (($sideQuestionIds.ContainsKey($gid) -or $isIndependentUserChat) -and -not $launchedChildIds.ContainsKey($gid)) {
                 $linkedPeers.Add([pscustomobject]@{ id = $gid; path = $cdir })
                 continue
             }
@@ -802,14 +831,12 @@ foreach ($gid in $guidSet.Keys) {
     }
 }
 $tempMediaSet = @{}
-foreach ($m in [regex]::Matches($rawAll, '(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)(?![nrt](?:\s|$|["'',;\\]))([A-Za-z0-9._()\[\]\-\u0080-\uFFFF]{2,}\.[A-Za-z0-9]{1,8})')) {
-    $tempMediaSet[$m.Groups[1].Value] = $true
-}
-# Also detect real files on disk inside tempmediaStorage (handles spaces, unicode, nested paths safely)
 $tempMediaDir = Join-Path $brainRoot "tempmediaStorage"
+$tempDirReadable = $false
 try {
     if (Test-Path -LiteralPath $tempMediaDir -PathType Container -ErrorAction Stop) {
         $tmFiles = @(Get-ChildItem -LiteralPath $tempMediaDir -Recurse -File -Force -ErrorAction Stop | Select-Object -First 2000)
+        $tempDirReadable = $true
         foreach ($tmf in $tmFiles) {
             $tmRel = $tmf.FullName.Substring($tempMediaDir.Length).TrimStart('\', '/')
             $tmRelPosix = $tmRel -replace '\\', '/'
@@ -822,6 +849,16 @@ try {
         }
     }
 } catch { }
+# Regex fallback when tempmediaStorage is unreadable in sandbox (or doesn't exist locally);
+# when tempMediaDir IS readable, only keep regex hits that actually exist on disk to prevent synthetic prose noise.
+foreach ($m in [regex]::Matches($rawAll, '(?<![.\w])tempmediaStorage(?:\\/|\\\\|/)(?![nrt](?:\s|$|["'',;\\]))([A-Za-z0-9._()\[\]\-\u0080-\uFFFF]{2,}\.[A-Za-z0-9]{1,8})')) {
+    $candName = $m.Groups[1].Value
+    if (-not $tempDirReadable) {
+        $tempMediaSet[$candName] = $true
+    } elseif (Test-Path -LiteralPath (Join-Path $tempMediaDir $candName) -PathType Leaf -ErrorAction SilentlyContinue) {
+        $tempMediaSet[$candName] = $true
+    }
+}
 $tempMediaRefs = @($tempMediaSet.Keys | Sort-Object -Unique)
 
 # Scan ephemeral brain directory (excluding .system_generated/, .tempmediaStorage/, and _finalize_* temp files)

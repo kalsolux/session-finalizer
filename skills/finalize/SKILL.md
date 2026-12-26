@@ -1,14 +1,16 @@
 ---
 name: finalize
 description: >-
-  Use ONLY when the user invokes /finalize or explicitly asks at the end of a
-  conversation to wrap up, recheck/perfect/finalize the whole session, distill
-  the conversation into a durable Markdown record, or judge whether the chat is
-  safe to delete. Do NOT trigger on mid-task requests to finalize a single code
-  change or document. Executes a strict 3-stage anti-false-confidence workflow:
-  (1) read-only full-transcript & storage recheck with a mandatory pause,
-  (2) lossless, empirically re-verifiable Markdown distillation, and (3)
-  fresh-context dual independent audit via run_workflow.
+  Use ONLY when the user explicitly invokes /finalize or explicitly asks at the
+  end of a conversation to distill, archive, or formally audit the whole session
+  into a durable Markdown record. Do NOT trigger on casual triage questions like
+  "safe to delete?", "good to delete?", or "worth finalizing?" (answer those
+  directly in 2–4 lines unless the user asks for a full /finalize audit), and do
+  NOT trigger on mid-task requests to finalize a single code change or document.
+  Executes a strict 3-stage anti-false-confidence workflow: (1) read-only
+  full-transcript & storage recheck with a mandatory pause, (2) lossless,
+  empirically re-verifiable Markdown distillation, and (3) fresh-context dual
+  independent audit via run_workflow.
 ---
 
 # Session Finalizer (`/finalize`)
@@ -33,7 +35,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
    - When `run_workflow` backgrounds in Stage 3, **end your turn immediately and wait for the reactive system wakeup**—never burn turns polling with `schedule` or `manage_task`.
 5. **Exact Save Locations (unless the user specifies another path):**
    - **No active workspace:** Save directly onto Desktop (`%USERPROFILE%\Desktop\YYYY-MM-DD_<topic-slug>.md` on Windows, `~/Desktop/YYYY-MM-DD_<topic-slug>.md` on macOS/Linux). Do **NOT** create a subfolder on Desktop.
-   - **Active workspace:** If an existing docs/notes/sessions folder exists (`docs/sessions`, `docs`, `sessions`, `notes`), save there; otherwise save cleanly at the workspace root. Do **NOT** create a new nested directory unless requested.
+   - **Active workspace:** If the workspace's `AGENTS.md` (or vault guide) specifies a destination and frontmatter schema for `/finalize` or session records, follow it; otherwise save in an existing docs/notes/sessions folder (`docs/sessions`, `docs`, `sessions`, `notes`), or cleanly at the workspace root. Do **NOT** create a new nested directory unless requested.
    - **Collision vs. in-place re-finalize:** If the target filename already exists, inspect its top lines first: if its `conversation_id` (YAML frontmatter) or `Conversation ID` matches `<conversation-id>`, update it **in place**; if it belongs to a *different* session or topic, append a short suffix (e.g. `-2` or first 6 chars of `<conversation-id>`).
 6. **Never leak raw secrets.** Never copy verbatim API keys, tokens, passwords, or credentials into the Markdown file. Record what the secret is and where it lives (redacted), and flag any exposed secret in Stage 1.
 7. **Anti-false-confidence lock:**
@@ -63,9 +65,9 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 5. **PAUSE and present a concise, glanceable Stage 1 Report** (~12–20 lines max):
    - **Session Scope:** 1–2 lines summarizing the main threads covered.
    - **Rough Edges / Unverified Items:** Bullet list (or `None found`).
-   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable, **and** remind briefly that Stage 3 does not re-read raw images/PDFs marked disposable—only approve `.user_uploaded/` if local originals exist or untranscribed visual details aren't needed), or whether specific files should be flagged to copy out before deletion (or `None`).
-   - **Proposed Save Path:** Exact path following Rule 5.
-   - **Next Step Prompt:** Ask concisely for the user's go-ahead—whether to fix/verify/move anything first, change the save path, or seal & audit now.
+   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` or `@[conversation:...]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable, **and** remind briefly that Stage 3 does not re-read raw images/PDFs marked disposable—only approve `.user_uploaded/` if local originals exist or untranscribed visual details aren't needed), or whether specific files should be flagged to copy out before deletion (or `None`).
+   - **Worth Distilling? + Proposed Save Path:** Give an honest 1-line take if the session was short/routine and everything important already lives durably on disk (explicitly offer skipping Stages 2–3 when a Markdown handoff isn't needed); otherwise propose the exact save path following Rule 5.
+   - **Next Step Prompt:** Ask concisely for the user's go-ahead—whether to skip finalizing, fix/verify/move anything first, change the save path, or seal & audit now.
    - **STOP HERE.** Do not run Stage 2 until the user responds.
 
 ---

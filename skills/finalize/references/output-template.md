@@ -4,6 +4,8 @@ Use this structure when writing the Stage 2 Markdown file. Adapt depth and secti
 
 Keep the **top layer (~20–30 lines)** scannable for a human glancing in 10 seconds, and put the **full lossless, re-verifiable record** below the fold for future AIs and deeper human reading.
 
+*(If an active workspace's `AGENTS.md` defines its own frontmatter schema—such as an Obsidian vault reserving `status` for projects—merge its required properties and use `session_status:` instead of `status:` so this note never collides with vault views.)*
+
 ---
 
 ```markdown
