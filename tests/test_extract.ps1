@@ -12,6 +12,7 @@ $extractScript = Join-Path $pluginRoot "skills\finalize\scripts\extract_session.
 $auditScript = Join-Path $pluginRoot "skills\finalize\scripts\audit_workflow.py"
 $skillDoc = Join-Path $pluginRoot "skills\finalize\SKILL.md"
 $templateDoc = Join-Path $pluginRoot "skills\finalize\references\output-template.md"
+$licenseDoc = Join-Path $pluginRoot "LICENSE"
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -27,6 +28,7 @@ Assert-True (Test-Path -LiteralPath $extractScript) "extract_session.ps1 missing
 Assert-True (Test-Path -LiteralPath $auditScript) "audit_workflow.py missing"
 Assert-True (Test-Path -LiteralPath $skillDoc) "SKILL.md missing"
 Assert-True (Test-Path -LiteralPath $templateDoc) "output-template.md missing"
+Assert-True (Test-Path -LiteralPath $licenseDoc) "LICENSE missing"
 if ($manifest.logo) {
     $logoPath = Join-Path $pluginRoot $manifest.logo
     Assert-True (Test-Path -LiteralPath $logoPath) "Manifest logo missing: $logoPath"
@@ -40,6 +42,7 @@ $tmpPeer = Join-Path $tmpRoot "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 $tmpMentionPeer = Join-Path $tmpRoot "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 $tmpChild = Join-Path $tmpRoot "cccccccc-cccc-cccc-cccc-cccccccccccc"
 $tmpAuditor = Join-Path $tmpRoot "dddddddd-dddd-dddd-dddd-dddddddddddd"
+$tmpWs = Join-Path $tmpRoot "sample_workspace"
 
 try {
     New-Item -ItemType Directory -Force -Path `
@@ -52,8 +55,13 @@ try {
         "$tmpMentionPeer\.system_generated\logs", `
         "$tmpChild\.system_generated\logs", `
         "$tmpAuditor\.system_generated\logs", `
-        "$tmpAuditor\.tempmediaStorage" | Out-Null
+        "$tmpAuditor\.tempmediaStorage", `
+        "$tmpWs" | Out-Null
 
+    Set-Content -Path "$tmpWs\inside.txt" -Value "inside"
+    Set-Content -Path "$tmpWs\diagram.png" -Value "ws_img"
+    Set-Content -Path "$tmpRoot\outside_note.txt" -Value "outside"
+    Set-Content -Path "$tmpRoot\outside_photo.png" -Value "outside_img"
     Set-Content -Path "$tmpParent\.tempmediaStorage\should_skip.png" -Value "cache"
     Set-Content -Path "$tmpRoot\tempmediaStorage\valid_pic.png" -Value "valid"
     Set-Content -Path "$tmpRoot\tempmediaStorage\My Shot (1).png" -Value "spaced"
@@ -77,7 +85,7 @@ try {
         (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:00Z";content="<USER_REQUEST>@[Side question (conversation bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb): Side] @[conversation:`"Other`"] is a [Conversation]:`nConversation ID: eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee check tempmediaStorage\n and .tempmediaStorage/nope.png and tempmediaStorage/fake_not_on_disk.png and tempmediaStorage/valid_pic.png and tempmediaStorage/My Shot (1).png and note task-open-5 finished in prose</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 6),
         # Step 1: Planner launching read_file, 4 commands (one fails out of order ahead of read_file), 3 schedules (manage_task, fired timer, active cron), workflows, manage_task
         (@{step_index=1;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-25T00:00:01Z";model="test";content="Running tools";tool_calls=@(
-            @{name="read_file";args=@{Path="foo.txt"}},
+            @{name="read_file";args=@{Path="$tmpWs\inside.txt"}},
             @{name="run_command";args=@{CommandLine="boom.exe";toolSummary="Out-of-order boom cmd"}},
             @{name="run_command";args=@{CommandLine="echo ok";toolSummary="Pass cmd"}},
             @{name="run_command";args=@{CommandLine="bad.exe";toolSummary="Truncated fail cmd"}},
@@ -130,25 +138,44 @@ try {
         # Step 19: mcp_demo_query output
         (@{step_index=19;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-25T00:00:14Z";content="rows=3"} | ConvertTo-Json -Compress -Depth 6),
         # Step 20: orphaned unmatched non-zero exit code (no pending tool slot) — tests UNMATCHED_NONZERO_COMMAND safety net
-        (@{step_index=20;source="MODEL";type="GENERIC";status="DONE";exit_code=7;created_at="2026-12-25T00:00:15Z";content="Orphaned boom"} | ConvertTo-Json -Compress -Depth 6)
+        (@{step_index=20;source="MODEL";type="GENERIC";status="DONE";exit_code=7;created_at="2026-12-25T00:00:15Z";content="Orphaned boom"} | ConvertTo-Json -Compress -Depth 6),
+        # Step 21: User turn with >1000-char prose, consecutive blank lines, and 4 image + 1 .txt attachments in <ADDITIONAL_METADATA>
+        (@{step_index=21;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:16Z";content=("<USER_REQUEST>Long turn start`n`n`n`n" + ("A" * 1250) + " LONG_TAIL_MARKER_V050</USER_REQUEST>`n<ADDITIONAL_METADATA>`nThe user attached the following images to this message:`n- $tmpParent\.user_uploaded\media_1.png`n- $tmpParent\.user_uploaded\media_2.jpg`n- $tmpParent\.user_uploaded\media_3.webp`n- $tmpParent\.user_uploaded\media_4.png`n- $tmpParent\.user_uploaded\keep_notes.txt`n</ADDITIONAL_METADATA>")} | ConvertTo-Json -Compress -Depth 6),
+        # Step 22: Read Scope Audit turn (own upload, skill self-read, outside-workspace deduped, outside media, workspace non-upload media)
+        (@{step_index=22;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-25T00:00:17Z";model="test";content="Inspecting files";tool_calls=@(
+            @{name="read_file";args=@{Path="$tmpParent\.user_uploaded\img_1.png"}},
+            @{name="read_file";args=@{Path=$skillDoc}},
+            @{name="read_file";args=@{Path="$tmpRoot\outside_note.txt"}},
+            @{name="read_file";args=@{Path="$tmpRoot\outside_note.txt"}},
+            @{name="read_file";args=@{Path="$tmpRoot\outside_photo.png"}},
+            @{name="read_file";args=@{Path="$tmpWs\diagram.png"}}
+        )} | ConvertTo-Json -Compress -Depth 6)
     )
     Set-Content -Path "$tmpParent\.system_generated\logs\transcript.jsonl" -Value $tLines -Encoding UTF8
 
-    $rawJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File $extractScript -BrainDir $tmpParent -WorkspacePath ""
+    $rawJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File $extractScript -BrainDir $tmpParent -WorkspacePath $tmpWs
     Assert-True ($LASTEXITCODE -eq 0) "extract_session.ps1 exited with $LASTEXITCODE"
     $summary = $rawJson | ConvertFrom-Json
 
     $fullMd = Get-Content -Raw -LiteralPath "$tmpParent\scratch\_finalize_extract.md"
     $s1Md = Get-Content -Raw -LiteralPath "$tmpParent\scratch\_finalize_stage1_index.md"
     $sec2 = ($fullMd -split "## 3\. All User Turns")[0]
+    $sec3S1 = (($s1Md -split "## 3\. All User Turns")[1] -split "## 5\. Assistant Replies")[0]
+    $sec3Full = (($fullMd -split "## 3\. All User Turns")[1] -split "## 5\. Assistant Replies")[0]
+    $readAuditBlock = ($sec2 -split "### Read Scope Audit")[1]
     $sec9 = ($fullMd -split "## 9\. Errors, Non-Zero Commands & Non-DONE Steps")[1]
 
-    Assert-True ($fullMd -match "Transcript Snapshot:\*\* 21 lines") "Transcript Snapshot header missing or wrong count"
-    Assert-True ($summary.transcriptLines -eq 21) "Summary transcriptLines mismatch: $($summary.transcriptLines)"
+    Assert-True ($fullMd -match "Transcript Snapshot:\*\* 23 lines") "Transcript Snapshot header missing or wrong count"
+    Assert-True ($summary.transcriptLines -eq 23) "Summary transcriptLines mismatch: $($summary.transcriptLines)"
     Assert-True ($sec2 -notmatch "should_skip\.png") ".tempmediaStorage leaked into Section 2"
     Assert-True ($summary.tempMediaReferences -eq 2 -and $sec2 -match "valid_pic\.png" -and $sec2 -match "My Shot \(1\)\.png" -and $sec2 -notmatch "nope\.png" -and $sec2 -notmatch "fake_not_on_disk\.png") "tempMediaReferences disk filter failed"
     Assert-True ($summary.linkedPeerSideQuestions -eq 2) "Expected 2 peer conversations (Side question + @[conversation]), got $($summary.linkedPeerSideQuestions)"
     Assert-True ($summary.linkedChildConversations -eq 1) "Expected 1 real subagent child (skipping auditor & peers), got $($summary.linkedChildConversations)"
+    Assert-True ($summary.scopedReadAuditCount -eq 3) "Expected 3 scoped read_file audit hits, got $($summary.scopedReadAuditCount)"
+    Assert-True ($readAuditBlock -match "outside_note\.txt.*outside-workspace, 2 reads") "Outside-workspace deduped read missing from Read Scope Audit"
+    Assert-True ($readAuditBlock -match "outside_photo\.png.*outside-workspace, non-upload-media") "Outside non-upload media read missing from Read Scope Audit"
+    Assert-True ($readAuditBlock -match "diagram\.png.*non-upload-media") "Workspace non-upload media read missing from Read Scope Audit"
+    Assert-True ($readAuditBlock -notmatch "inside\.txt" -and $readAuditBlock -notmatch "img_1\.png" -and $readAuditBlock -notmatch "SKILL\.md") "In-scope/upload/self read leaked into Read Scope Audit"
     Assert-True ($sec9 -match "RUN_COMMAND_NONZERO, status: \*\*EXIT_9\*\*") "Out-of-order exit_code:9 missed"
     Assert-True ($sec9 -match "UNMATCHED_NONZERO_COMMAND, status: \*\*EXIT_7\*\*") "Orphaned UNMATCHED_NONZERO_COMMAND exit_code:7 missed"
     Assert-True ($sec9 -match "RUN_COMMAND_NONZERO, status: \*\*EXIT_2\*\*") "Truncated JSON exit_code:2 missed"
@@ -163,8 +190,11 @@ try {
     Assert-True ($fullMd -match "mcp_demo_query" -and $fullMd -match '\[REDACTED\]' -and $fullMd -notmatch "super_secret_should_redact") "MCP arg preview missing or secret not redacted"
     Assert-True ($s1Md -match "Uploaded images/screenshots:\*\* 15 file") "Stage 1 image batching missing"
     Assert-True ($s1Md -notmatch "PASSING_TAIL_MARKER_XYZ" -and $fullMd -match "PASSING_TAIL_MARKER_XYZ") "Stage 1 vs full passing output tail mismatch"
+    Assert-True ($sec3S1 -match "\[4 image\(s\) attached\]" -and $sec3S1 -match "keep_notes\.txt" -and $sec3S1 -notmatch "media_1\.png") "Stage 1 Section 3 attachment image collapse failed"
+    Assert-True ($sec3Full -match "media_1\.png" -and $sec3Full -match "media_4\.png" -and $sec3Full -match "keep_notes\.txt") "Full extract Section 3 lost attachment paths"
+    Assert-True ($sec3S1 -match "\[excerpted \d+ chars" -and $sec3S1 -match "LONG_TAIL_MARKER_V050" -and ($s1Md -notmatch "(\r?\n[ \t]*){3,}")) "Stage 1 compact user-turn cap or blank-line squeeze failed"
 
-    Write-Output "PASS [2/2]: all 20 synthetic extract_session.ps1 regression assertions passed!"
+    Write-Output "PASS [2/2]: all 27 synthetic extract_session.ps1 regression assertions passed!"
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpRoot

@@ -174,6 +174,7 @@ $userTurns = New-Object System.Collections.Generic.List[object]
 $qaExchanges = New-Object System.Collections.Generic.List[object]
 $assistantReplies = New-Object System.Collections.Generic.List[object]
 $writtenFiles = New-Object System.Collections.Generic.List[object]
+$readFileCalls = New-Object System.Collections.Generic.List[object]
 $commandsRun = New-Object System.Collections.Generic.List[object]
 $webSearches = New-Object System.Collections.Generic.List[object]
 $subagentsAndWorkflows = New-Object System.Collections.Generic.List[object]
@@ -447,6 +448,12 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     $slot.ref = [pscustomobject]@{
                         step_index = $stepIdx
                         questions_raw = Unwrap-Arg $tArgs.questions
+                    }
+                }
+                elseif ($tName -eq "read_file") {
+                    $rfPath = Unwrap-Arg $tArgs.Path
+                    if (-not [string]::IsNullOrWhiteSpace($rfPath)) {
+                        $readFileCalls.Add([pscustomobject]@{ step_index = $stepIdx; path = $rfPath })
                     }
                 }
                 elseif ($tName -notin @("read_file", "update_focus", "update_steps")) {
@@ -922,6 +929,46 @@ $suggestedSaveDir = $desktopDir
 $workspaceInfo = New-Object System.Collections.Generic.List[string]
 $workspaceInputs = @($WorkspacePath -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) })
 
+# Deterministic read_file scope audit: summarize outside-workspace or non-upload media reads
+$finalizeSkillDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\', '/')
+$ownUploadsDir = Join-Path $brainDirFull ".user_uploaded"
+$ownTempCacheDir = Join-Path $brainDirFull ".tempmediaStorage"
+$workspaceFullDirs = @($workspaceInputs | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/') })
+$auditMediaExts = @(".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif", ".pdf", ".mp4", ".webm", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac")
+$scopedReadMap = [ordered]@{}
+foreach ($rf in $readFileCalls) {
+    $rfRaw = $rf.path.Trim()
+    $rfResolved = $rfRaw
+    if (-not [System.IO.Path]::IsPathRooted($rfRaw)) {
+        if ($workspaceFullDirs.Count -gt 0) {
+            try { $rfResolved = [System.IO.Path]::GetFullPath((Join-Path $workspaceFullDirs[0] $rfRaw)) } catch { $rfResolved = $rfRaw }
+        }
+    } else {
+        try { $rfResolved = [System.IO.Path]::GetFullPath($rfRaw) } catch { $rfResolved = $rfRaw }
+    }
+    if ((Test-PathInsideDir $rfResolved $finalizeSkillDir) -or (Test-PathInsideDir $rfResolved $ownTempCacheDir)) { continue }
+    $inOwnBrain = Test-PathInsideDir $rfResolved $brainDirFull
+    $inOwnUploads = Test-PathInsideDir $rfResolved $ownUploadsDir
+    $inAnyWs = $false
+    foreach ($wsDir in $workspaceFullDirs) {
+        if (Test-PathInsideDir $rfResolved $wsDir) { $inAnyWs = $true; break }
+    }
+    $rfExt = try { ([System.IO.Path]::GetExtension($rfResolved)).ToLowerInvariant() } catch { "" }
+    $isMedia = ($rfExt -in $auditMediaExts)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($workspaceFullDirs.Count -gt 0 -and -not $inAnyWs -and -not $inOwnBrain) { $reasons.Add("outside-workspace") }
+    if ($isMedia -and -not $inOwnUploads) { $reasons.Add("non-upload-media") }
+    if ($reasons.Count -gt 0) {
+        $normKey = $rfResolved.ToLowerInvariant()
+        if (-not $scopedReadMap.Contains($normKey)) {
+            $scopedReadMap[$normKey] = [pscustomobject]@{ path = $rfResolved; reasons = ($reasons -join ", "); first_step = $rf.step_index; count = 1 }
+        } else {
+            $scopedReadMap[$normKey].count++
+        }
+    }
+}
+$scopedReadAudit = @($scopedReadMap.Values)
+
 if ($workspaceInputs.Count -gt 0) {
     $gitExe = (Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $gitExe) {
@@ -985,6 +1032,40 @@ if ($workspaceInputs.Count -gt 0) {
 } else {
     $workspaceInfo.Add("- **Workspace Path:** None (non-workspace conversation)")
     $workspaceInfo.Add("- **Suggested Save Directory:** ``$desktopDir`` (directly onto Desktop, no subfolder)")
+}
+
+function Compact-Stage1UserTurn {
+    param([string]$Text, [string]$UploadSlash, [string]$UploadBack)
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    $t = $Text.Replace($UploadSlash, '.user_uploaded/').Replace($UploadBack, '.user_uploaded\')
+    if ($t.Contains('[Attachments / Metadata]')) {
+        $parts = [regex]::Split($t, '(?m)^\[Attachments / Metadata\]\r?\n?')
+        $rebuilt = New-Object System.Collections.Generic.List[string]
+        $rebuilt.Add($parts[0].TrimEnd())
+        for ($pIdx = 1; $pIdx -lt $parts.Count; $pIdx++) {
+            $imgCount = 0
+            $kept = New-Object System.Collections.Generic.List[string]
+            foreach ($ln in ($parts[$pIdx] -split "\r?\n")) {
+                if ($ln -match '(?i)\.user_uploaded[/\\][^\r\n]+\.(?:png|jpe?g|webp|gif|bmp|heic|heif)\b') {
+                    $imgCount++
+                } elseif ($ln -match '(?i)^\s*(?:The user (?:has )?attached the following images|The user attached images|Attached images)[^\r\n]*:?\s*$') {
+                    continue
+                } elseif (-not [string]::IsNullOrWhiteSpace($ln)) {
+                    $kept.Add($ln)
+                }
+            }
+            if ($kept.Count -eq 0 -and $imgCount -gt 0) {
+                $rebuilt.Add("[$imgCount image(s) attached]")
+            } elseif ($kept.Count -gt 0) {
+                $rebuilt.Add('[Attachments / Metadata]')
+                if ($imgCount -gt 0) { $rebuilt.Add("[$imgCount image(s) attached]") }
+                foreach ($k in $kept) { $rebuilt.Add($k) }
+            }
+        }
+        $t = ($rebuilt -join "`n").Trim()
+    }
+    $t = [regex]::Replace($t, "(\r?\n[ \t]*){3,}", "`n`n")
+    return (Truncate-Text $t 1000)
 }
 
 # Build Markdown extraction outputs (full for Stage 3 audit + compact index for Stage 1)
@@ -1065,6 +1146,20 @@ function Build-ExtractMarkdown {
     }
     [void]$sb.AppendLine("")
 
+    [void]$sb.AppendLine('### Read Scope Audit (outside-workspace & non-upload media `read_file` calls)')
+    if ($scopedReadAudit.Count -eq 0) {
+        [void]$sb.AppendLine("- None")
+    } else {
+        foreach ($sr in ($scopedReadAudit | Select-Object -First 30)) {
+            $cntNote = if ($sr.count -gt 1) { ", $($sr.count) reads, first step $($sr.first_step)" } else { ", step $($sr.first_step)" }
+            [void]$sb.AppendLine("- ``$($sr.path)`` ($($sr.reasons)$cntNote)")
+        }
+        if ($scopedReadAudit.Count -gt 30) {
+            [void]$sb.AppendLine("- ... ($($scopedReadAudit.Count - 30) more)")
+        }
+    }
+    [void]$sb.AppendLine("")
+
     [void]$sb.AppendLine("## 3. All User Turns (Complete Chronological Index)")
     $ownBrainUploadSlash = ($brainDirFull -replace '\\', '/') + '/.user_uploaded/'
     $ownBrainUploadBack = $brainDirFull + '\.user_uploaded\'
@@ -1072,8 +1167,7 @@ function Build-ExtractMarkdown {
         $tNote = if ($u.truncated) { " **[TRUNCATED in compact transcript — check line $($u.line) of transcript_full.jsonl]**" } else { "" }
         [void]$sb.AppendLine("### Step $($u.step_index) (line $($u.line), $($u.created_at))$tNote")
         if ($CompactReplies) {
-            $uText = $u.text.Replace($ownBrainUploadSlash, '.user_uploaded/').Replace($ownBrainUploadBack, '.user_uploaded\')
-            [void]$sb.AppendLine((Truncate-Text $uText 1600))
+            [void]$sb.AppendLine((Compact-Stage1UserTurn $u.text $ownBrainUploadSlash $ownBrainUploadBack))
         } else {
             [void]$sb.AppendLine($u.text)
         }
@@ -1200,7 +1294,11 @@ function Build-ExtractMarkdown {
         }
     }
 
-    return $sb.ToString()
+    $outStr = $sb.ToString()
+    if ($CompactReplies) {
+        $outStr = [regex]::Replace($outStr, "(\r?\n[ \t]*){3,}", "`n`n")
+    }
+    return $outStr
 }
 
 $fullText = Build-ExtractMarkdown -CompactReplies $false
@@ -1237,6 +1335,7 @@ $summaryObj = [pscustomobject]@{
     linkedChildConversations = $linkedChildren.Count
     linkedPeerSideQuestions = $linkedPeers.Count
     tempMediaReferences = $tempMediaRefs.Count
+    scopedReadAuditCount = $scopedReadAudit.Count
 }
 
 ConvertTo-Json -InputObject $summaryObj -Depth 4

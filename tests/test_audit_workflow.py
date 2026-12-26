@@ -8,6 +8,7 @@ or directly with any standard Python 3.10+ interpreter:
 import ast
 import hashlib
 import json
+import os
 import pathlib
 import tempfile
 
@@ -204,10 +205,14 @@ with tempfile.TemporaryDirectory() as td:
     durable_abs = desktop_dir / "final_handoff.md"
     durable_abs.write_text("# handoff", encoding="utf-8")
     md_sample = "\n".join(
-        ["## Deliverables & Where They Live"]
+        [
+            "## Deliverables & Where They Live",
+            f"- `{peer / '.user_uploaded' / 'peer.png'}`",
+        ]
         + [f"- `{parent / '.user_uploaded' / f'shot_{i:02d}.png'}`" for i in range(50)]
         + [
             f"- `{durable_abs}`",
+            "- `D:\\?`",
             "- `README.md`",
             "- `docs/real.md`",
             "- `docs/My Report (v2).md`",
@@ -218,7 +223,15 @@ with tempfile.TemporaryDirectory() as td:
     )
     ref_checks = ns["extract_and_check_referenced_paths"](md_sample, parent, [str(ws)])
     ref_by_path = {pathlib.Path(r["path"]).name: r["exists"] for r in ref_checks}
+    ref_rec_by_name = {pathlib.Path(r["path"]).name: r for r in ref_checks}
     assert ref_by_path.get("final_handoff.md") is True, f"Durable path crowded out: {ref_checks}"
+    assert ref_rec_by_name["final_handoff.md"].get("in_other_conversation_storage") is False
+    assert ref_rec_by_name["peer.png"]["inside_ephemeral_conversation_storage"] is False
+    assert ref_rec_by_name["peer.png"]["in_other_conversation_storage"] is True
+    assert ref_rec_by_name["shot_00.png"]["inside_ephemeral_conversation_storage"] is True
+    assert ref_rec_by_name["shot_00.png"]["in_other_conversation_storage"] is False
+    if os.name == "nt":
+        assert not any("?" in r["path"] for r in ref_checks), f"Windows '?' wildcard leaked into referenced_paths: {ref_checks}"
     assert ref_by_path.get("README.md") is True, f"Workspace root file not checked: {ref_checks}"
     assert ref_by_path.get("My Report (v2).md") is True, f"Spaced relative path not checked: {ref_checks}"
     assert ref_by_path.get("real.md") is True
@@ -265,10 +278,12 @@ with tempfile.TemporaryDirectory() as td:
     ]), encoding="utf-8")
     assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
 
-# 5. Prompt invariants: Cold-Reader .user_uploaded/ isolation, Transcript <USER_DISPOSABLE_FILES>, no "(Round " bias
+# 5. Prompt invariants: Cold-Reader .user_uploaded/ isolation, Transcript <USER_DISPOSABLE_FILES>, soft image budget, hesitant/delegated rules, no "(Round " bias
 t_prompt_src = SRC[SRC.index("def build_transcript_prompt("):SRC.index("def build_cold_reader_prompt(")]
 c_prompt_src = SRC[SRC.index("def build_cold_reader_prompt("):SRC.index("async def run_audits(")]
 assert "<USER_DISPOSABLE_FILES>" in t_prompt_src
+assert "10–12" in t_prompt_src and "soft budget" in t_prompt_src
+assert "unsure" in t_prompt_src and "you decide" in t_prompt_src
 assert ".user_uploaded/" in c_prompt_src
 assert "(Round {" not in t_prompt_src and "(Round {" not in c_prompt_src
 
@@ -314,6 +329,21 @@ protected_sample = [{"location": "this_conversation_storage", "relative_path": "
 res_prot = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, [], protected_sample, cav_clean)
 assert res_prot["verdict_ceiling"] == "SAFE_AFTER_SAVING_ASSETS" and len(res_prot["host_protected_assets"]) == 1
 
+# Cross-chat .user_uploaded mention must NOT suppress own chat's protected image batch
+own_upload_batch = [
+    {"location": "user_uploaded_attachment", "relative_path": f".user_uploaded/s_{i:02d}.png", "full_path": f"C:\\brain\\11111111-1111-1111-1111-111111111111\\.user_uploaded\\s_{i:02d}.png", "size_bytes": 100}
+    for i in range(10)
+]
+c_other_chat_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in C:\\brain\\22222222-2222-2222-2222-222222222222\\.user_uploaded"])
+res_cross_chat = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_other_chat_dl}, [], own_upload_batch, cav_clean)
+assert len(res_cross_chat["host_protected_assets"]) == 1, f"Other chat's .user_uploaded suppressed own batch protection: {res_cross_chat}"
+c_own_rel_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
+res_own_rel = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_rel_dl}, [], own_upload_batch, cav_clean)
+assert res_own_rel["host_protected_assets"] == [], f"Relative .user_uploaded/ shorthand caused duplicate host_protected_assets: {res_own_rel}"
+c_own_slash_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in C:/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"])
+res_own_slash = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_slash_dl}, [], own_upload_batch, cav_clean)
+assert res_own_slash["host_protected_assets"] == [], f"Slash-normalized own dir caused duplicate host_protected_assets: {res_own_slash}"
+
 c_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
 assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_dl}, [])["verdict_ceiling"] == "SAFE_AFTER_SAVING_ASSETS"
 c_unlisted = dict(clean_c, safe_to_delete=False, unlisted_stranded_assets=["diagram.png"], assets_requiring_download=["diagram.png"])
@@ -343,6 +373,8 @@ with tempfile.TemporaryDirectory() as td2:
     (b2 / "scratch" / "probe.py").write_text("print(1)", encoding="utf-8")
     (b2 / "scratch" / "empty.txt").write_bytes(b"")
     (b2 / ".user_uploaded" / "orig.png").write_bytes(b"UPLOADED_IMG_BYTES_123")
+    for img_i in range(9):
+        (b2 / ".user_uploaded" / f"extra_{img_i:02d}.png").write_bytes(f"EXTRA_IMG_{img_i}".encode("utf-8"))
     (tm2 / "dup_upload.png").write_bytes(b"UPLOADED_IMG_BYTES_123")
     (b2 / "copied_report.pdf").write_bytes(b"IDENTICAL_REPORT_BYTES")
     (b2 / "stranded_plan.md").write_text("# Uncopied plan", encoding="utf-8")
@@ -377,10 +409,13 @@ with tempfile.TemporaryDirectory() as td2:
     assert any("overly broad" in b.lower() for b in dry_out["host_blockers"]), f"Broad '.' disposable not blocked: {dry_out['host_blockers']}"
     assert len(dry_out["verified_durable_copies"]) == 1 and dry_out["verified_durable_copies"][0]["relative_path"] == "copied_report.pdf"
     assert dry_out["ignored_junk_files_count"] == 1
-    assert dry_out["protected_non_scratch_assets_count"] == 3  # stranded_plan.md + orig.png + dup_upload.png
+    assert dry_out["protected_non_scratch_assets_count"] == 12  # stranded_plan.md + 10 .user_uploaded pngs + dup_upload.png
+    # Verify common_report compacts large image batches instead of dumping individual filenames
+    inv_batches = [x for x in dry_out["storage_inventory"] if x.get("location") == "user_uploaded_attachment_image_batch"]
+    assert len(inv_batches) == 1 and inv_batches[0]["image_count"] == 10, f"common_report storage_inventory not compacted: {dry_out['storage_inventory']}"
     assert dry_out["handoff_caveats"]["open_loops_count"] == 1
 
-    # 7b. Directory-prefix disposables ("scratch/", ".user_uploaded/") + SHA-256 dedup of tempmediaStorage copy
+    # 7b. Directory-prefix disposables ("scratch/", ".user_uploaded/") + SHA-256 dedup of tempmediaStorage copy + compacted acknowledged_disposable
     buf2 = io.StringIO()
     dry_ns2 = {
         "args": {
@@ -393,13 +428,15 @@ with tempfile.TemporaryDirectory() as td2:
         exec(dry_src, dry_ns2)
     dry_out2 = json.loads(buf2.getvalue())
     assert dry_out2["host_blockers"] == [], f"Unexpected blockers: {dry_out2['host_blockers']}"
-    disp_rels = {x["relative_path"] for x in dry_out2["acknowledged_disposable"]}
+    disp_batches = [x for x in dry_out2["acknowledged_disposable"] if x.get("location") == "user_uploaded_attachment_image_batch"]
+    assert len(disp_batches) == 1 and disp_batches[0]["image_count"] == 10, f"common_report acknowledged_disposable not compacted: {dry_out2['acknowledged_disposable']}"
+    disp_rels = {x.get("relative_path") for x in dry_out2["acknowledged_disposable"] if x.get("relative_path")}
     assert "dup_upload.png" in disp_rels, f"SHA-256 disposable dedup missed tempmediaStorage copy: {disp_rels}"
-    assert any(p.endswith("probe.py") for p in disp_rels) and any(p.endswith("orig.png") for p in disp_rels)
+    assert any(p.endswith("probe.py") for p in disp_rels)
     assert dry_out2["protected_non_scratch_assets_count"] == 1  # only stranded_plan.md remains
 
 print(json.dumps({
     "all_audit_workflow_regression_tests_passed": True,
     "plugin_root": str(PLUGIN_ROOT),
-    "checks_passed": 12,
+    "checks_passed": 16,
 }, indent=2))

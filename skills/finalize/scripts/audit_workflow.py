@@ -429,7 +429,7 @@ def extract_and_check_referenced_paths(md_text: str, base_brain: pathlib.Path, w
         for match in re.findall(pat, md_text):
             cleaned = urllib.parse.unquote(match) if is_url else match
             cleaned = cleaned.split("#", 1)[0].strip().rstrip(".,;:")
-            if any(ch in cleaned for ch in "<>*"):
+            if any(ch in cleaned for ch in ("<>*?" if os.name == "nt" else "<>*")):
                 continue
             p = pathlib.Path(cleaned)
             exists = p.exists()
@@ -446,6 +446,7 @@ def extract_and_check_referenced_paths(md_text: str, base_brain: pathlib.Path, w
                 "exists": exists,
                 "is_dir": p.is_dir() if exists else False,
                 "inside_ephemeral_conversation_storage": inside,
+                "in_other_conversation_storage": (in_any_brain and not inside),
             }
             if in_any_brain:
                 if len(ephemeral_results) < 40:
@@ -960,7 +961,7 @@ You have ZERO prior memory of this conversation. Your job is to eliminate false 
 
 RULES:
 {COMMON_RULES}
-- **Media & Quota Discipline:** Read `_finalize_extract.md` and the staged Markdown completely first (batching chunk reads in parallel). Spot-check `transcript_full.jsonl` ONLY for specific `[TRUNCATED]` or `[excerpted ...]` lines that could contain meaningful omitted context. Do **NOT** bulk-read raw images or PDFs in `.user_uploaded/` unless a specific claim in the Markdown looks contradicted by `_finalize_extract.md` or unsupported in transcript text—and if you must inspect an image/PDF, pass `MediaResolution: "low"` (or `"medium"` only for dense small text) and inspect only key final/authoritative files rather than superseded intermediate screenshots.
+- **Media & Quota Discipline:** Read `_finalize_extract.md` and the staged Markdown completely first (batching chunk reads in parallel). Spot-check `transcript_full.jsonl` ONLY for specific `[TRUNCATED]` or `[excerpted ...]` lines that could contain meaningful omitted context. Do **NOT** bulk-read raw images or PDFs in `.user_uploaded/` unless a specific claim in the Markdown looks contradicted by `_finalize_extract.md` or unsupported in transcript text—and keep any necessary visual spot-checks within a soft budget of **at most ~10–12 key final/authoritative receipt screenshots** at `MediaResolution: "low"` by default (`"medium"` only for dense small text), avoiding secondary/intermediate step captures when transcript text already agrees.
 
 READ COMPLETELY:
 1. Extracted session record: `{extract_path}`
@@ -977,7 +978,7 @@ Files/folders claimed by the main agent to be user-approved disposable at Stage 
 <USER_DISPOSABLE_FILES>
 {disp_json}
 </USER_DISPOSABLE_FILES>
-(Verify against the user's actual Stage 1 reply in `_finalize_extract.md` that the user genuinely approved discarding each listed file/folder—do NOT treat a vague go-ahead as blanket approval to discard `.user_uploaded/` or top-level artifacts unless the Stage 1 prompt explicitly asked about them and the user agreed.)
+(Verify against the user's actual Stage 1 reply in `_finalize_extract.md` that the user genuinely approved discarding each listed file/folder—do NOT treat a vague go-ahead or hesitant/hedged reply like `"unsure"` / `"yes(?)"` as approval; explicit delegation like `"you decide"` covers only already-transcribed UI screenshots and throwaway `scratch/` files, never unique non-image payloads lacking a verified durable copy on disk.)
 
 HUNT FOR:
 1. `blocking_omissions`: any meaningful user request, preference, constraint, decision, rejected alternative + rationale, pivot, valuable meta-commentary, error/pitfall, side-thread, or exact non-reconstructible value (command, path, ID, URL, config, quote) present in the session but missing, distorted, softened, or over-compressed in the Markdown.
@@ -1101,11 +1102,18 @@ def compute_verdict_summary(
     host_protected_assets = []
     if protected_assets:
         existing_dl_blob = "\n".join(str(x) for x in assets_to_download).lower()
+        existing_dl_norm = existing_dl_blob.replace("\\", "/")
         comp_protected = compact_storage_for_prompt(protected_assets)
         for item in comp_protected:
             if item.get("location") == "user_uploaded_attachment_image_batch":
                 dir_str = str(item.get("directory") or "").lower()
-                if dir_str and dir_str not in existing_dl_blob and ".user_uploaded" not in existing_dl_blob:
+                dir_norm = dir_str.replace("\\", "/").rstrip("/")
+                matched_dir = bool(dir_norm and dir_norm in existing_dl_norm)
+                matched_rel_upload = bool(
+                    dir_norm.endswith("/.user_uploaded")
+                    and re.search(r"(?:^|[^0-9a-f/\\])\.user_uploaded(?:/|$|[\s),;`'\"]|\.(?:\s|$))", existing_dl_norm)
+                )
+                if dir_norm and not matched_dir and not matched_rel_upload:
                     host_protected_assets.append(
                         f"{item['image_count']} uploaded image(s) in {item['directory']} (not approved disposable or verified copied)"
                     )
@@ -1168,10 +1176,10 @@ common_report = {
     "markdown_path": markdown_path,
     "markdown_sha256": md_sha256,
     "auditor_model": auditor_model,
-    "storage_inventory": storage_inventory,
+    "storage_inventory": prompt_storage_inventory,
     "protected_non_scratch_assets_count": len(protected_non_scratch_assets),
-    "acknowledged_disposable": acknowledged_disposable,
-    "verified_durable_copies": verified_durable_copies,
+    "acknowledged_disposable": prompt_acknowledged_disposable,
+    "verified_durable_copies": prompt_verified_durable_copies,
     "ignored_junk_files_count": len(ignored_junk_files),
     "linked_storage_notes": linked_notes,
     "git_states": git_states,

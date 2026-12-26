@@ -2,6 +2,26 @@
 
 All notable changes to **`session-finalizer`** (`/finalize`) are documented in this file.
 
+## [0.5.0] - 2026-12-27
+*First public release (`0.x` preview) — payload/token scaling fixes, deterministic read-scope auditing, and public documentation.*
+
+### Added
+- **MIT `LICENSE` & public landing-page `README.md`:** Added MIT license (`Copyright (c) 2026 kalsolux`) and rewrote `README.md` covering why host-verified dual auditing beats prompt-only `/handoff`, a 3-stage Mermaid flowchart, the honest boundary between `/finalize` auditing and live interactive debugging, Windows / PowerShell 7 install & quickstart, a redacted sample verdict, and third-party model quota guidance.
+- **Deterministic Read Scope Audit (`extract_session.ps1`, `SKILL.md`):** Summarizes any outside-workspace or non-upload media `read_file` calls in Stage 1 (`- None` when clean, deduplicated with read counts and skipping `/finalize`'s own skill files) and reports `scopedReadAuditCount` in the extractor JSON summary.
+
+### Fixed
+- **Compacted Stage 3 `common_report` storage payloads (`audit_workflow.py`):** Reused `prompt_storage_inventory`, `prompt_acknowledged_disposable`, and `prompt_verified_durable_copies` in `common_report`, cutting `output.txt` bloat by 50–75% on image-heavy sessions so trailing host facts aren't skipped by partial `read_file` windows.
+- **Aligned Stage 1 disposable guidance & approval boundaries (`SKILL.md`, `audit_workflow.py`):** Corrected the doc-vs-code mismatch on `.user_uploaded/` image reads (marking disposable skips download/archival flagging; auditors may still spot-check key screenshots without archiving them) and defined hesitant replies (`"unsure"`, `"yes(?)"`, `"maybe"`) as NOT approved while scoping delegated approval (`"you decide"`) strictly to already-transcribed UI screenshots and throwaway `scratch/` files.
+- **Windows `?` wildcard skip, peer-storage tagging & stricter `.user_uploaded` match (`audit_workflow.py`):** Extended Windows path-check wildcard skipping to `?`, added `in_other_conversation_storage` alongside `inside_ephemeral_conversation_storage`, and tightened the `.user_uploaded` protected-asset fallback to match normalized directory paths or standalone relative shorthand (preventing cross-chat path prefixes from suppressing protection).
+- **Tool-explicit Stage 2 collision check (`SKILL.md`):** Clarified that Stage 2 checks for an existing target file via `read_file` (`StartLine: 1, EndLine: 15`) rather than shell `Test-Path`, avoiding sandbox `Access is denied` errors.
+- **Pre-public hygiene audit:** Verified zero personal paths, private workspace references, or raw secrets across the repository and release history.
+
+### Improved
+- **Soft visual spot-check budget (`audit_workflow.py`):** Added a ~10–12 image soft cap at `MediaResolution: "low"` by default in `build_transcript_prompt()` to prevent multi-round Transcript Auditor token spikes on screenshot-heavy sessions.
+- **Compact Stage 1 index scaling (`extract_session.ps1`):** In `$CompactReplies` mode only (`_finalize_stage1_index.md`), collapsed per-turn `.user_uploaded/` image bullet lists inside `[Attachments / Metadata]` to `[N image(s) attached]` (preserving non-image attachments), squeezed consecutive blank lines, and trimmed compact user-turn previews from `1,600` to `1,000` chars while keeping `_finalize_extract.md` lossless.
+- **Safer `SAFE_AFTER_SAVING_ASSETS` checklist ordering (`SKILL.md`):** Required listing **Must download/copy before deleting** directly under the verdict—above **Already saved on disk**—when stranded assets remain.
+- **Expanded regression coverage (`tests/test_extract.ps1`, `tests/test_audit_workflow.py`):** Added automated assertions for `LICENSE`, Stage 1 image-list collapsing & blank-line squeezing, deterministic Read Scope Audit, `common_report` batch compaction, Windows `?` skip, `in_other_conversation_storage`, cross-chat `.user_uploaded` protection, and prompt guardrails.
+
 ## [0.4.0] - 2026-12-26
 *Live active-workspace & multi-chat friction polish.*
 

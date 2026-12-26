@@ -51,21 +51,21 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 
 1. Locate this conversation's `<BrainDir>` (your `<Artifact Directory Path>`, e.g. `C:\Users\<username>\.gemini\antigravity\brain\<conversation-id>`) and primary active workspace path (if any).
 2. Run the deterministic extractor script ([extract_session.ps1](./scripts/extract_session.ps1)) so early or compacted turns, Q&A answers, command outputs, git status, and linked child-agent storage are inspected:
-   - **Windows (`pwsh`):**
+   - **Windows / PowerShell 7 (`pwsh`):**
      ```powershell
      pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/extract_session.ps1" -BrainDir "<Artifact Directory Path>" -WorkspacePath "<primary-workspace-or-semicolon-separated-workspaces-or-empty>"
      ```
-   - *(If `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
+   - *(macOS/Linux fallback: `v0.5.0` targets Windows / PowerShell 7; if `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated` and `.tempmediaStorage`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
 3. Read `<BrainDir>/scratch/_finalize_stage1_index.md` (the compact Stage 1 index—usually fits in one `read_file` call even on very long chats; consult `<BrainDir>/scratch/_finalize_extract.md` or spot-check specific lines of `transcript_full.jsonl` in parallel only if early compacted replies or substantive `[TRUNCATED]` outputs matter).
 4. Cross-check the entire session for:
    - Unfinished user requests, contradictions, or rough edges
    - Claims or edits **not** empirically verified after the final change (including non-zero command exits in Section 9)
    - Files stranded **only** inside `<BrainDir>`, linked child-agent storage, or `tempmediaStorage` that would be lost or orphaned if the chat is deleted (note any obvious throwaway probe scripts so the user can confirm they are disposable)
-   - Uncommitted/untracked workspace changes (if in a git repo) or exposed secrets
+   - Uncommitted/untracked workspace changes (if in a git repo), exposed secrets, or any outside-workspace / non-upload media `read_file` paths flagged in Section 2's Read Scope Audit
 5. **PAUSE and present a concise, glanceable Stage 1 Report** (~12–20 lines max):
    - **Session Scope:** 1–2 lines summarizing the main threads covered.
-   - **Rough Edges / Unverified Items:** Bullet list (or `None found`).
-   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` or `@[conversation:...]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable, **and** remind briefly that Stage 3 does not re-read raw images/PDFs marked disposable—only approve `.user_uploaded/` if local originals exist or untranscribed visual details aren't needed), or whether specific files should be flagged to copy out before deletion (or `None`).
+   - **Rough Edges / Unverified Items:** Bullet list (or `None found`). Include a 1-line note if Section 2's Read Scope Audit flagged any outside-workspace or non-upload media `read_file` paths.
+   - **Files Inside Conversation Storage:** Any non-system files in `<BrainDir>` (separating deliverables, `.user_uploaded` pasted screenshots/attachments, and scratch files; internal `.tempmediaStorage` read-cache copies are already excluded) or real linked subagent/media storage (mention any `@[Side question]` or `@[conversation:...]` peer chats only as separate chats, not children of this one). Ask concisely whether `.user_uploaded/` and `scratch/` can be treated as **disposable** (note that whole folders like `".user_uploaded/"` or `"scratch/"` can be marked disposable, **and** note that marking `.user_uploaded/` disposable skips download/archival flagging—Stage 3 auditors may still spot-check key screenshots for accuracy, without archiving them, so only approve `.user_uploaded/` if local originals exist or untranscribed visual details aren't needed), or whether specific files should be flagged to copy out before deletion (or `None`).
    - **Worth Distilling? + Proposed Save Path:** Give an honest 1-line take if the session was short/routine and everything important already lives durably on disk (explicitly offer skipping Stages 2–3 when a Markdown handoff isn't needed); otherwise propose the exact save path following Rule 5.
    - **Next Step Prompt:** Ask concisely for the user's go-ahead—whether to skip finalizing, fix/verify/move anything first, change the save path, or seal & audit now.
    - **STOP HERE.** Do not run Stage 2 until the user responds.
@@ -76,7 +76,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 
 Once the user gives the go-ahead:
 
-1. **Batch in parallel (AFTER any Stage 1.5 fixes/commands finish):** Re-run `extract_session.ps1` so `_finalize_extract.md` is fresh and includes the user's Stage 1 checkpoint reply plus any approved fixes/commands (Stage 3 deterministically blocks on stale extracts!) AND read [output-template.md](./references/output-template.md) (plus check if the target save path already exists).
+1. **Batch in parallel (AFTER any Stage 1.5 fixes/commands finish):** Re-run `extract_session.ps1` so `_finalize_extract.md` is fresh and includes the user's Stage 1 checkpoint reply plus any approved fixes/commands (Stage 3 deterministically blocks on stale extracts!) AND read [output-template.md](./references/output-template.md) (plus check if the target save path already exists using `read_file` with `StartLine: 1, EndLine: 15`, not shell `Test-Path`).
 2. Write the permanent Markdown file to the confirmed durable destination using `write_file`:
    - **Exclude `/finalize` self-mechanics** (don't narrate Stage 1's internal script calls or Stage 3's host/audit checks—frame live disk checks naturally as facts to verify—but DO reflect the user's Stage 1 decisions and accepted open loops).
    - **Top Layer (Human Glance):** Clear title, metadata, 3–5 bullet `At a Glance`, explicit `Deliverables & Where They Live` (including this finalized Markdown file itself under durable disk files, plus anything still inside conversation storage to download/copy—if **>10** undownloaded files remain, keep `Deliverables & Where They Live` as a short grouped summary and place itemized file paths in an `## Appendix: Ephemeral File Inventory` at the bottom so the top stays a 10-second human glance!), and `For a Future AI Picking This Up`.
@@ -109,6 +109,7 @@ Immediately after writing the Markdown file:
        "round_num": 1
      }
      ```
+   - **Disposable approval boundary:** Treat hesitant or hedged replies (e.g., `"unsure"`, `"yes(?)"`, `"maybe"`) as **NOT approved**. Explicit delegation (e.g., `"you decide"`) covers only already-transcribed UI screenshots and throwaway `scratch/` files—never unique non-image payloads (`.txt`, `.pdf`, scripts, exports) lacking a verified durable copy on disk.
 2. Inspect the JSON output (`verdict_ceiling`, `verdict_display`, `handoff_caveats`, `audit_incomplete`, `markdown_sha256`, `host_blockers`—which includes extract freshness, expanded secret scanning, and broad-disposable checks—`host_protected_assets`, `verified_durable_copies`, plus both auditors' findings including `unapproved_disposables`, `unlisted_stranded_assets`, and `assets_requiring_download`).
 3. **Bounded Auto-Tighten Loop (maximum 2 repair rounds, ONLY on the Markdown file):**
    - If `host_blockers` reports a stale `_finalize_extract.md`, re-run `extract_session.ps1` first before re-running Stage 3. If `unapproved_disposables` flags entries the user didn't actually approve, remove them from `user_disposable_files` and list any resulting stranded items in the Markdown.
@@ -137,6 +138,7 @@ Present a **concise, balanced** closing summary (critical facts immediately glan
    - **`NOT SAFE TO DELETE`** *(when `verdict_ceiling == "NOT_SAFE_TO_DELETE"` or `audit_incomplete` is `true`, listing every remaining blocking reason verbatim)*
    - **Caveats line (when `handoff_caveats.caveats_summary` is non-empty):** Print the host-computed 1-line summary right under the verdict (e.g. `Recorded inside handoff: 2 open loops · 1 unverified claim · 3 uncommitted git files`), followed by at most **1–3 short bullets** naming the key open loops / unverified items so deleting without opening the file still carries zero surprises.
 2. **Deliverables Checklist:**
+   - **Order when `verdict_ceiling == "SAFE_AFTER_SAVING_ASSETS"`:** Put **Must download/copy before deleting** FIRST—directly under the verdict (and caveats line, if any), *above* **Already saved on disk**—so required downloads cannot be skipped on reflex.
    - **Already saved on disk:** Clickable `file://` link to the finalized Markdown file + any durable project/output files from the session *(noting that deleting the chat will NOT delete files saved on disk)*.
    - **Must download/copy before deleting:** Exact list of any remaining items from `assets_requiring_download` / `host_protected_assets`, **OR** explicitly confirm: *"Nothing else needs to be downloaded—every deliverable is already saved durably on disk."*
 3. **Audit Receipts (3–5 short bullets):**

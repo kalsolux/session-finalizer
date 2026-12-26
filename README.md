@@ -1,34 +1,157 @@
 # Session Finalizer (`/finalize`)
 
-A global Antigravity plugin providing the `/finalize` slash command to close out any conversation—coding, research, writing, planning, or sprawling multi-topic chats—without false confidence or runaway third-party model quota burn.
+An Antigravity plugin that turns substantial conversations—coding, research, architecture, writing, or sprawling multi-topic threads—into a **lossless, empirically re-verifiable Markdown source of truth**, audited by two fresh-context read-only reviewers against host-verified disk, git, and storage facts before you click Delete.
 
-## When to Use (and Skip) `/finalize`
+> **Platform Scope (`v0.5.0`):** Targets **Windows + PowerShell 7 (`pwsh`)** with a zero-dependency Stage 1 extractor (`extract_session.ps1`). Stage 3 (`audit_workflow.py`) runs inside Antigravity's Python `run_workflow` runtime; macOS/Linux users can still use the manual transcript fallback in [`SKILL.md`](skills/finalize/SKILL.md). `v1.0.0` is reserved for a cross-platform `run_workflow` extractor and multi-environment validation — see [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
-- **Use `/finalize`** at the end of substantial chats with decisions, research, pivots, or files you'd regret losing when you delete the conversation.
-- **Skip `/finalize`** on quick one-off questions or small tweaks where everything already lives cleanly on disk—casual `"safe to delete?"` or `"worth finalizing?"` questions won't auto-launch `/finalize`.
+---
 
-## Tip for Protecting Third-Party Model Quota (Claude / GPT)
+## Why Host-Verified Dual Auditing Beats Prompt-Only `/handoff`
 
-Long conversations re-send the full chat history on every turn. If you used a third-party partner model (such as Claude Opus or GPT) during your session, **switch the model selector to a first-party Gemini model (e.g., Gemini Carbon or Gemini Neon) *before* running `/finalize`**. Because `/finalize` reads `transcript.jsonl` directly from disk, Gemini sees 100% of what happened in the conversation without spending extra partner-model quota—and Stage 3 automatically defaults its independent auditors to first-party `pro` reasoning.
+Asking an agent inside a long chat to *"write a handoff summary—is it safe to delete?"* fails in predictable ways: early turns have been compacted out of memory, failed commands get glossed over, files sitting inside ephemeral `brain/<conversation-id>/` storage look "saved," and the same model grades its own homework.
+
+| Failure Mode | Prompt-Only `/handoff` | `session-finalizer` (`/finalize`) |
+| :--- | :--- | :--- |
+| **Compacted history & failed exits** | Relies on lossy in-context recall | Deterministically parses `transcript.jsonl` + `transcript_full.jsonl` (including structured `exit_code`s, `SYSTEM_MESSAGE` events, out-of-order parallel tool failures, and background tasks) |
+| **Self-grading bias** | Same chat grades its own summary | Two blind, fresh-context read-only `research` auditors (**Transcript Fidelity** + **Cold-Reader & Reality**) start from `NOT SAFE TO DELETE` |
+| **Phantom files & stranded uploads** | Trusts prose claims about what is on disk | Python host checks real path existence, `git status` / `diff --stat`, SHA-256 durable-copy matching, linked subagent/grandchild storage, and 12-family secret scanning |
+| **Optimistic "safe to delete" verdicts** | Prompt-level honor system | Code-computed `verdict_ceiling` + deterministic asset protection floor; main agent is forbidden from upgrading past host/auditor ceilings |
+| **Silent partner-model quota burn** | Re-sends long chat history on Claude/GPT | Reads `transcript.jsonl` from disk (switch to Gemini first) and defaults Stage 3 auditors to first-party `pro` with a soft visual spot-check budget |
+
+---
 
 ## How It Works (3 Stages)
 
-1. **Stage 1 — Full-Session Recheck (Read-Only + Mandatory Pause):**
-   - Scans the conversation's actual `transcript.jsonl` / `transcript_full.jsonl` on disk (including `SYSTEM_MESSAGE` events, structured `exit_code`s, signature-aware parallel tool matching + out-of-order `edit_file`/`write_file` failure capture, full `<guid>/task-<N>` background task failures & fired one-shot timer resolution, `[excerpted ...; check line N]` pointers on clipped command/search/subagent/MCP outputs, redacted MCP tool argument summaries, ephemeral storage excluding internal `.tempmediaStorage` read-cache copies, linked subagent child storage vs. independent peer `@[Side question]` / `@[conversation:...]` chats, and disk-verified `tempmediaStorage`), checks single or multi-root workspace/git state, resolves Windows OneDrive Known Folder Move Desktop paths properly, and emits a compact Stage 1 index (`_finalize_stage1_index.md`) alongside the full extract (`_finalize_extract.md`) with snapshot freshness metadata.
-   - Presents a short, glanceable Pre-Finalization Report—honestly advising when a lightweight chat isn't worth distilling—and **always pauses** for your go-ahead before touching or sealing anything (supporting whole-folder disposable approvals like `scratch/` or `.user_uploaded/` with a clear reminder that Stage 3 doesn't re-read raw images/PDFs marked disposable).
-2. **Stage 2 — Lossless, Re-Verifiable Distillation:**
-   - Writes a standalone, vault-ready Markdown source of truth with clean YAML frontmatter (respecting any active workspace `AGENTS.md` schema, e.g., using `session_status:` when a vault reserves `status:` for projects), a true 10-second human glance layer at the top (keeping long ephemeral-attachment inventories in a bottom appendix when >10 files remain), and a full lossless, empirically re-verifiable record below (preserving reasoning, pivots, rejected alternatives, verified claims with re-verification proof steps, redacted secrets, quarantined assumptions, and open loops).
-   - Saves directly to your **Desktop** when outside a workspace, or follows workspace `AGENTS.md` / existing docs/notes/sessions folders (else workspace root) when inside a workspace. Re-running `/finalize` on the same conversation updates its existing file in place.
-3. **Stage 3 — Fresh-Context Dual Independent Audit:**
-   - Runs two blind, read-only `research` auditors (no `write_file`/`edit_file` tools) via `run_workflow` on the `pro` tier by default, both starting from `NOT SAFE TO DELETE` and backed by host-verified disk/git (`diff --stat`)/storage facts: extract freshness checking, broad-disposable guards, recursive depth-2 linked subagent/grandchild storage discovery (excluding independent peer user chats), automatic ignore of 0-byte/OS/scratch-cache junk, SHA-256 durable-copy matching + disposable dedup, grouped batch handling for large screenshot uploads, media-disciplined token guardrails, and 12-family host-side secret scanning:
-     - **Transcript Fidelity Auditor** (checks every user ask, nuance, pivot, decision, and verifies `user_disposable_files` against your actual Stage 1 reply without wasting quota bulk-re-reading superseded screenshots).
-     - **Cold-Reader, Reality & Asset Auditor** (reads only the Markdown + host-verified disk/git/storage facts to verify standalone clarity, empirical re-verification paths, unlisted stranded assets, and any remaining assets requiring download before deletion).
-   - Automatically tightens *only* the Markdown file (up to 2 rounds) if auditors catch omissions, enforces code-computed verdict ceilings (`SAFE_TO_DELETE` / `SAFE_AFTER_SAVING_ASSETS` / `NOT_SAFE_TO_DELETE`) plus a deterministic floor protecting non-scratch artifacts/uploads/child deliverables while disregarding obviously useless scratch junk, distinguishes clean wrap-ups from `SAFE TO DELETE (OPEN ITEMS RECORDED)` with an actionable caveats strip (`open loops · unverified claims · uncommitted git files`), stamps the verified SHA-256 footer, and delivers a concise, honest closing summary. Deletion always stays 100% in your hands.
+```mermaid
+flowchart TD
+    U(["User invokes /finalize"]) --> S1["Stage 1: extract_session.ps1 — full transcript, storage, git & Read Scope Audit"]
+    S1 --> P{"Mandatory Human Pause — confirm rough edges, disposables & save path"}
+    P -- "Skip (already durable)" --> DONE1(["Done — no file written"])
+    P -- "Fix / verify first" --> FIX["User-approved follow-ups"] --> S2
+    P -- "Proceed" --> S2["Stage 2: Fresh re-extract + lossless, re-verifiable Markdown on disk"]
+    S2 --> H["Stage 3 Host Verification (audit_workflow.py) — paths · git diff --stat · SHA-256 copies · 12-family secrets"]
+    H --> A1["Transcript Fidelity Auditor (read-only, fresh context)"]
+    H --> A2["Cold-Reader & Reality Auditor (read-only, fresh context)"]
+    A1 --> V["Code-Computed Verdict Ceiling + Protected Asset Floor"]
+    A2 --> V
+    V -- "Markdown-fixable gap (max 2 rounds)" --> T["Tighten Markdown ONLY (never edit user code)"] --> H
+    V -- "Final round" --> STAMP["Append SHA-256 Audit Stamp + Honest Verdict & Deliverables Checklist"]
+    STAMP --> DEL(["User clicks Delete when ready (100% hands-off)"])
+```
+
+1. **Stage 1 — Full-Session Recheck (Read-Only + Mandatory Pause):** Runs [`extract_session.ps1`](skills/finalize/scripts/extract_session.ps1) to build a compact Stage 1 index (`_finalize_stage1_index.md`) alongside the lossless full extract (`_finalize_extract.md`), checks workspace/git state, inventories ephemeral conversation & linked subagent storage (excluding internal `.tempmediaStorage` read-caches and independent peer chats), runs a deterministic **Read Scope Audit** for any outside-workspace or non-upload media `read_file` calls, and **always pauses** for your review before writing anything.
+2. **Stage 2 — Lossless, Re-Verifiable Distillation:** Re-runs the extractor so the snapshot includes your Stage 1 checkpoint reply, checks for filename collisions via `read_file`, and writes an inverted-pyramid Markdown source of truth using [`output-template.md`](skills/finalize/references/output-template.md): a 10-second human glance at the top (moving >10 undownloaded files into a bottom appendix) and full reasoning, pivots, rejected alternatives, empirically re-verifiable facts, redacted secrets, quarantined assumptions, and open loops below.
+3. **Stage 3 — Fresh-Context Dual Independent Audit:** Runs [`audit_workflow.py`](skills/finalize/scripts/audit_workflow.py) via `run_workflow` with two structurally read-only `research` auditors (`pro` tier by default) backed by host-computed disk, git, storage, extract-freshness, and 12-family secret checks. Auto-tightens *only* the Markdown file (up to 2 rounds) if omissions are found, enforces code-computed verdict ceilings (`SAFE_TO_DELETE`, `SAFE_AFTER_SAVING_ASSETS`, `NOT_SAFE_TO_DELETE`), appends a verifiable SHA-256 audit stamp footer, and leaves chat deletion 100% in your hands.
+
+---
+
+## Honest Boundary: `/finalize` vs. Live Interactive Debugging
+
+`/finalize` Stage 3 is a **distillation-integrity and claim-overstatement auditor**, not a replacement for live interactive debugging—and it intentionally stays read-only.
+
+| What `/finalize` Stage 3 Catches Reliably | What Belongs in Live Interactive Debugging |
+| :--- | :--- |
+| Claims in the handoff that overstate what scripts or commands actually checked in `transcript_full.jsonl` | Running new shell probes, test suites, or diagnostic scripts against live disks/environments |
+| Bugs already visible in logged scripts that prose misattributed or glossed over | Executing fixed scripts and inspecting new runtime behavior or outputs |
+| Claimed output files that don't actually exist on disk (`exists: false`) or live inside ephemeral brain storage | Manual inspection of binary files, rendered PDFs, or scrubbing video/media outputs |
+| Hesitant or ambiguous Stage 1 disposal replies (`"unsure"`, `"yes(?)"`) and unapproved non-image discards | Exhaustive pixel-level privacy/content review across dozens of raw uploaded screenshots |
+| Missing re-verification steps, dropped open loops, stranded child-agent deliverables, and leaked secret tokens | Deciding architectural trade-offs or performing risky destructive operations |
+
+### When to Use (and Skip) `/finalize`
+
+- **Use `/finalize`** at the end of substantial sessions with decisions, research, pivots, scripts, or attachments you'd regret losing after deleting the chat.
+- **Skip `/finalize`** on quick one-off questions or tiny edits already committed cleanly on disk—casual `"safe to delete?"` or `"worth finalizing?"` questions won't auto-launch `/finalize`, and Stage 1 will honestly recommend skipping Stages 2–3 when a handoff isn't needed.
+
+---
+
+## Install & Quickstart
+
+### Requirements
+- **Antigravity** (with `run_workflow` support)
+- **Windows** with **PowerShell 7 (`pwsh`)** on `PATH`
+- **Git** *(optional; enables workspace dirty-file and `diff --stat` checks)*
+
+### Install
+Clone the plugin into Antigravity's global plugins directory:
+
+```powershell
+git clone https://github.com/kalsolux/session-finalizer.git "$HOME\.gemini\config\plugins\session-finalizer"
+```
+
+Reload/restart Antigravity if plugins aren't hot-reloaded, then confirm **Session Finalizer** is enabled in your Plugins Manager.
+
+### Quickstart
+1. At the end of a substantial session, type **`/finalize`**.
+2. Review the short **Stage 1 Pre-Finalization Report** (rough edges, stranded files, Read Scope Audit, proposed save path). Reply with any fixes you want first, which folders are disposable (e.g., `scratch/`, `.user_uploaded/`), and your go-ahead.
+3. Let Stages 2–3 distill, audit, tighten (if needed), and stamp the Markdown file.
+4. Read the **Honest Verdict & Deliverables Checklist**, copy any listed stranded items if `SAFE_AFTER_SAVING_ASSETS` fired, and click **Delete** yourself when ready.
+
+### Default Save Locations
+- **No active workspace:** Saves directly onto your **Desktop** (`YYYY-MM-DD_<topic-slug>.md`, no subfolder; OneDrive Known Folder Move aware).
+- **Active workspace:** Respects workspace `AGENTS.md` destination and frontmatter rules (e.g., `session_status:` when a vault reserves `status:` for projects); otherwise saves in an existing `docs/sessions`, `docs`, `sessions`, or `notes` folder, or cleanly at workspace root.
+- **Re-finalizing the same chat:** Detects matching `conversation_id` via `read_file` and updates the existing file in place.
+
+---
+
+## Sample Final Verdict
+
+```markdown
+### Verdict: `SAFE TO DELETE (OPEN ITEMS RECORDED)`
+Recorded inside handoff: 2 open loops · 1 unverified claim · 1 uncommitted git file
+- Run the rollback script on staging before dropping the legacy schema
+- Benchmark query latency at 10k concurrent rows (unverified: tested on a 500-row fixture only)
+
+### Deliverables Checklist
+- **Already saved on disk** *(safe—deleting this chat will NOT delete these)*:
+  - `2026-12-27_schema-migration-audit.md` — Finalized session source of truth
+  - `scripts/verify_migration.ps1` — Verification helper
+- **Must download/copy before deleting:**
+  - Nothing else needs to be downloaded—every deliverable is already saved durably on disk.
+
+### Audit Receipts
+- **Transcript Fidelity Auditor (`pro`):** Verified all user decisions, script pivots, and explicit Stage 1 disposal approval for `.user_uploaded/` UI screenshots.
+- **Cold-Reader & Reality Auditor (`pro`):** Verified durable paths on disk, git state, and re-verification commands cleanly cold.
+- **Stage 3 Auto-Tightening:** Round 1 caught one overstated `"100% verified"` claim against raw script output and one missing output file; tightened Markdown and passed cleanly on Round 2 (`Content SHA-256: a1b2c3d4e5f60718`).
+
+Conversation left untouched—click **Delete** whenever you're ready.
+```
+
+*(When `SAFE_AFTER_SAVING_ASSETS` fires instead, **Must download/copy before deleting** is placed directly under the verdict—above **Already saved on disk**—so required downloads are impossible to reflex-skip.)*
+
+---
+
+## Tip: Protect Third-Party Model Quota (Claude / GPT)
+
+Long conversations re-send the full chat history on every turn. If you worked in a third-party partner model (such as Claude or GPT):
+
+1. **Switch the chat model selector to a first-party Gemini model *before* typing `/finalize`.** Because `/finalize` reads `transcript.jsonl` directly from disk, Gemini sees 100% of the conversation without spending extra partner-model quota.
+2. **Stage 3 automatically defaults to `auditor_model: "pro"`** (first-party frontier Gemini reasoning), enforces a soft visual spot-check budget (~10–12 key receipt screenshots at low resolution), and compacts large screenshot inventories in host reports—keeping audit cost predictable even on 200+ step, image-heavy chats.
+
+---
+
+## Core Invariants
+
+- **100% hands-off on deletion:** Never calls `DeleteConversation` or `UpdateConversation`.
+- **Mandatory Stage 1 pause:** Never edits work files or writes the final handoff without explicit user go-ahead.
+- **Read-only auditors & fail-closed ceilings:** Both Stage 3 auditors run on the `research` role (no write/edit tools); errors, timeouts, or single-auditor runs always fail closed to `NOT_SAFE_TO_DELETE`.
+- **Clear disposal boundaries:** Hesitant replies (`"unsure"`, `"yes(?)"`) never count as disposal approval; delegated approval (`"you decide"`) covers only already-transcribed UI screenshots and throwaway `scratch/` files—never unique non-image payloads without verified durable copies.
+- **Zero-secret guarantee:** Host-side deterministic scanner blocks 12 high-confidence credential/token families before any `SAFE` verdict can pass.
+
+---
 
 ## Regression Tests
 
-- **Manifest & extractor (`pwsh`):**
+Both suites are self-contained and write only to temporary directories:
+
+- **Manifest, bundle & Stage 1 extractor (`pwsh`):**
   ```powershell
   pwsh -NoProfile -ExecutionPolicy Bypass -File tests/test_extract.ps1
   ```
-- **Stage 3 host logic & verdict ceilings (`run_workflow` or Python 3.10+):** Run `tests/test_audit_workflow.py` via `run_workflow` (`ScriptPath`) or `python tests/test_audit_workflow.py`.
+- **Stage 3 host logic, secret scanner, storage compaction & verdict ceilings:**
+  Run `tests/test_audit_workflow.py` via Antigravity's `run_workflow` (`ScriptPath` — verified primary runner; also compatible with standalone Python 3.10+ where installed).
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 kalsolux
