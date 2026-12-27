@@ -1,7 +1,7 @@
 {
   "name": "session-finalizer",
   "displayName": "Session Finalizer",
-  "description": "End-of-session /finalize workflow: inspects the full conversation transcript and ephemeral assets, distills a lossless re-verifiable Markdown source of truth, and runs fresh-context dual independent audits for an honest deletion verdict.",
+  "description": "End-of-session /finalize workflow: checks the full transcript and temporary chat storage, writes a verifiable Markdown record, and runs two read-only audits for a delete-readiness verdict.",
   "version": "0.5.1",
   "repository": "https://github.com/kalsolux/session-finalizer",
   "logo": "assets/logo.svg",
