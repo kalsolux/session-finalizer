@@ -66,7 +66,7 @@ flowchart TD
 
 1. **Recheck & pause** ([`extract_session.ps1`](skills/finalize/scripts/extract_session.ps1)): Parses the full transcript, checks git and child-agent storage, flags any unexpected file reads, and waits for your go-ahead. It also runs parser sanity checks so transcript format changes fail instead of silently dropping data.
 2. **Write the record** ([`output-template.md`](skills/finalize/references/output-template.md)): Saves a short overview at the top, followed by decisions, pivots, rejected approaches, verifiable facts, redacted secrets, and open loops.
-3. **Audit & stamp** ([`audit_workflow.py`](skills/finalize/scripts/audit_workflow.py)): Checks real disk paths, git state, durable copies, and common secret patterns, then runs two read-only reviewers. If something is missing or overstated, it tightens *only* the Markdown file before stamping it with a SHA-256 fingerprint and returning `SAFE_TO_DELETE`, `SAFE_AFTER_SAVING_ASSETS`, or `NOT_SAFE_TO_DELETE`.
+3. **Audit & stamp** ([`audit_workflow.py`](skills/finalize/scripts/audit_workflow.py)): Checks real disk paths, git state, durable copies, and common secret patterns, then runs two read-only reviewers. If something is missing or overstated, it tightens *only* the Markdown file before stamping it with a 16-hex LF-normalized body fingerprint and returning `SAFE_TO_DELETE`, `SAFE_AFTER_SAVING_ASSETS`, or `NOT_SAFE_TO_DELETE`.
 
 ---
 
@@ -139,7 +139,9 @@ If `SAFE_AFTER_SAVING_ASSETS` is returned instead, **Must download/copy before d
 
 - **No automatic deletion:** The plugin never deletes or modifies a conversation.
 - **No silent edits:** Stage 1 always pauses before writing the record, and Stage 3 only edits the Markdown file (never your code).
-- **Fail-closed checks:** Read-only `pro`-tier reviewers run under bounded token and screenshot budgets. Errors, timeouts, unreadable storage, parser sanity-check failures, or secret matches block a `SAFE` verdict and return `NOT_SAFE_TO_DELETE`.
+- **Fail-closed checks:** Reviewers use Antigravity's read-only `research` agent type (`pro` tier by default; runtime-enforced read-only, no network) with default caps of **`3,000,000` tokens/round** (counting cached prefix reads, max 3 rounds, 4 agents, 30 min/round) and a soft budget of **~10–12 low-res image spot-checks**. Errors, timeouts, unreadable storage, parser sanity-check failures, or secret matches block a `SAFE` verdict and return `NOT_SAFE_TO_DELETE`.
+- **What `SAFE_TO_DELETE` means:** It means no blocking gaps, detected secrets, or unverified stranded assets turned up in the host checks and two reviews—not a mathematical guarantee. The main agent still supplies `user_disposable_files` (cross-checked by the transcript reviewer against your Stage 1 reply), relays the verdict, and appends the stamp.
+- **Pattern-based secret scan:** Deterministic checks cover 12 common formats (provider keys, PEM blocks, JWTs, DB URLs with credentials, bearer tokens, and selected `*_PASSWORD`/`*_SECRET` env assignments). Generic values like `API_KEY=...` or `password: ...` are not caught by regex, so skim the saved Markdown before committing or sharing it.
 - **Cautious disposal rules:** Ambiguous replies never approve discarding files, and unique non-image files require a verified durable copy.
 
 ---
@@ -149,7 +151,8 @@ If `SAFE_AFTER_SAVING_ASSETS` is returned instead, **Must download/copy before d
 - **Can I run this on macOS or Linux?** Stage 1's PowerShell script is Windows-only for now. You can use the manual fallback described in [`SKILL.md`](skills/finalize/SKILL.md).
 - **Why PowerShell instead of Python for Stage 1?** Stage 1 is a zero-dependency script so it doesn't rely on a system Python install. Stage 3 uses the Python runtime inside Antigravity's `run_workflow`. Cross-platform extraction is planned later.
 - **Why not just keep old chats?** If that works for you, skip this. `/finalize` is for pruning long threads without losing decisions or stranded files, or saving a portable Markdown record in your repo.
-- **How heavy is Stage 3 on tokens?** It spawns two fresh-context, read-only reviewers under bounded token and screenshot budgets, reading the saved transcript from disk instead of inheriting your active chat context.
+- **How heavy is Stage 3 on tokens?** Both reviewers are fresh-context and read from disk instead of inheriting your active chat history. The caps in **Safeguards** are hard ceilings, not typical usage (override with `Args.max_tokens`).
+- **What if I want zero-risk preservation before deleting?** Back up the raw conversation folder (`transcript_full.jsonl`, `.user_uploaded/`, artifacts, and linked child outputs) to a local folder **outside Git** first—raw transcripts can contain secrets. `/finalize` is built for clean, readable handoffs rather than replacing a raw backup.
 - **Why did I get `NOT_SAFE_TO_DELETE` even though the notes look complete?** A host check likely failed closed. Check the output for a secret match, unreadable path or child storage, parser sanity check failure, or reviewer timeout/budget limit.
 
 ---

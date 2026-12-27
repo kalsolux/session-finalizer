@@ -377,17 +377,27 @@ res_prot = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_rea
 assert res_prot["verdict_ceiling"] == "SAFE_AFTER_SAVING_ASSETS" and len(res_prot["host_protected_assets"]) == 1
 
 # Cross-chat .user_uploaded mention must NOT suppress own chat's protected image batch
+if os.name == "nt":
+    own_upload_dir = "C:\\brain\\11111111-1111-1111-1111-111111111111\\.user_uploaded"
+    other_upload_dir = "C:\\brain\\22222222-2222-2222-2222-222222222222\\.user_uploaded"
+    own_upload_slash = "C:/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"
+    upload_sep = "\\"
+else:
+    own_upload_dir = "/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"
+    other_upload_dir = "/brain/22222222-2222-2222-2222-222222222222/.user_uploaded"
+    own_upload_slash = own_upload_dir
+    upload_sep = "/"
 own_upload_batch = [
-    {"location": "user_uploaded_attachment", "relative_path": f".user_uploaded/s_{i:02d}.png", "full_path": f"C:\\brain\\11111111-1111-1111-1111-111111111111\\.user_uploaded\\s_{i:02d}.png", "size_bytes": 100}
+    {"location": "user_uploaded_attachment", "relative_path": f".user_uploaded/s_{i:02d}.png", "full_path": f"{own_upload_dir}{upload_sep}s_{i:02d}.png", "size_bytes": 100}
     for i in range(10)
 ]
-c_other_chat_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in C:\\brain\\22222222-2222-2222-2222-222222222222\\.user_uploaded"])
+c_other_chat_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"10 images in {other_upload_dir}"])
 res_cross_chat = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_other_chat_dl}, [], own_upload_batch, cav_clean)
 assert len(res_cross_chat["host_protected_assets"]) == 1, f"Other chat's .user_uploaded suppressed own batch protection: {res_cross_chat}"
 c_own_rel_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
 res_own_rel = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_rel_dl}, [], own_upload_batch, cav_clean)
 assert res_own_rel["host_protected_assets"] == [], f"Relative .user_uploaded/ shorthand caused duplicate host_protected_assets: {res_own_rel}"
-c_own_slash_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in C:/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"])
+c_own_slash_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"10 images in {own_upload_slash}"])
 res_own_slash = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_slash_dl}, [], own_upload_batch, cav_clean)
 assert res_own_slash["host_protected_assets"] == [], f"Slash-normalized own dir caused duplicate host_protected_assets: {res_own_slash}"
 
