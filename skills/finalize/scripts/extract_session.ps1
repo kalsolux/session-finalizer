@@ -104,14 +104,20 @@ function Test-PathInsideDir {
 # Lazy loader for specific lines from transcript_full.jsonl so user prompts and Q&A
 # answers are never truncated even in very long conversations.
 $script:fullLinesCache = $null
+$script:fullTranscriptLoadFailed = $false
+$canaryWarnings = New-Object System.Collections.Generic.List[string]
 function Get-FullTranscriptEntry {
     param([int]$ZeroBasedIndex)
     if (-not $hasFullTranscript) { return $null }
     if ($null -eq $script:fullLinesCache) {
         try {
-            $script:fullLinesCache = Get-Content -LiteralPath $transcriptFullPath -Encoding UTF8
+            $script:fullLinesCache = @(Get-Content -LiteralPath $transcriptFullPath -Encoding UTF8 -ErrorAction Stop)
         } catch {
             $script:fullLinesCache = @()
+            if (-not $script:fullTranscriptLoadFailed) {
+                $script:fullTranscriptLoadFailed = $true
+                $canaryWarnings.Add("Failed to load transcript_full.jsonl for truncated-step hydration: $($_.Exception.Message)")
+            }
         }
     }
     if ($ZeroBasedIndex -ge 0 -and $ZeroBasedIndex -lt $script:fullLinesCache.Count) {
@@ -165,7 +171,7 @@ function Test-TaskFailureText {
     return $false
 }
 
-$lines = Get-Content -LiteralPath $transcriptPath -Encoding UTF8
+$lines = @(Get-Content -LiteralPath $transcriptPath -Encoding UTF8)
 $totalTranscriptLines = $lines.Count
 $totalSteps = 0
 $lastStepIndex = -1
@@ -262,6 +268,8 @@ function Take-MatchingToolSlot {
         $preferredNames = @("write_file", "edit_file")
     } elseif ($ContentStr -match 'Timer scheduled|Cron scheduled') {
         $preferredNames = @("schedule")
+    } elseif ($ContentStr -match '(?m)^Duration:\s+\S+[\r\n]+A1:') {
+        $preferredNames = @("ask_question")
     }
 
     if ($null -ne $preferredNames) {
@@ -279,6 +287,11 @@ function Take-MatchingToolSlot {
     return $fallback
 }
 
+$parseErrorCount = 0
+$nonSelfToolCalls = 0
+$genericStepCount = 0
+$nonEmptyUserTurns = 0
+
 for ($i = 0; $i -lt $lines.Count; $i++) {
     $lineNum = $i + 1
     $rawLine = $lines[$i]
@@ -287,6 +300,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
     try {
         $entry = $rawLine | ConvertFrom-Json -Depth 20
     } catch {
+        $parseErrorCount++
         $problemSteps.Add([pscustomobject]@{
             line = $lineNum; step_index = -1; type = "PARSE_ERROR"; status = "ERROR"; detail = "Malformed JSON line"
         })
@@ -329,6 +343,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
             }
         }
         $cleaned = Clean-UserRequest $userContent
+        if (-not [string]::IsNullOrWhiteSpace($cleaned)) { $nonEmptyUserTurns++ }
         # A retried/re-sent message reuses the same step_index: keep only the latest copy.
         $dupes = @($userTurns | Where-Object { $_.step_index -eq $stepIdx })
         foreach ($d in $dupes) { [void]$userTurns.Remove($d) }
@@ -375,6 +390,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 }
 
                 if ($tName -in @("write_file", "edit_file")) {
+                    $nonSelfToolCalls++
                     $fpath = Unwrap-Arg $tArgs.Path
                     $wfObj = [pscustomobject]@{
                         step_index = $stepIdx
@@ -388,6 +404,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                 }
                 elseif ($tName -eq "run_command") {
                     $cmd = Unwrap-Arg $tArgs.CommandLine
+                    if ($cmd -notmatch 'extract_session\.ps1') { $nonSelfToolCalls++ }
                     $summary = Unwrap-Arg $tArgs.toolSummary
                     $cmdObj = [pscustomobject]@{
                         step_index = $stepIdx
@@ -403,6 +420,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     $slot.ref = $cmdObj
                 }
                 elseif ($tName -eq "search_web") {
+                    $nonSelfToolCalls++
                     $q = Unwrap-Arg $tArgs.query
                     $dom = Unwrap-Arg $tArgs.domain
                     $wsObj = [pscustomobject]@{
@@ -415,6 +433,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     $slot.ref = $wsObj
                 }
                 elseif ($tName -in @("invoke_subagent", "run_workflow", "schedule")) {
+                    $nonSelfToolCalls++
                     $desc = if ($tName -eq "run_workflow") {
                         Unwrap-Arg $tArgs.Description
                     } elseif ($tName -eq "schedule") {
@@ -438,6 +457,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     $slot.ref = $swObj
                 }
                 elseif ($tName -eq "manage_task") {
+                    $nonSelfToolCalls++
                     $slot.ref = [pscustomobject]@{
                         step_index = $stepIdx
                         action = Unwrap-Arg $tArgs.Action
@@ -445,18 +465,23 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     }
                 }
                 elseif ($tName -eq "ask_question") {
+                    $nonSelfToolCalls++
+                    $qVal = $tArgs.questions
+                    if ($qVal -is [string]) { $qVal = Unwrap-Arg $qVal }
                     $slot.ref = [pscustomobject]@{
                         step_index = $stepIdx
-                        questions_raw = Unwrap-Arg $tArgs.questions
+                        questions_raw = $qVal
                     }
                 }
                 elseif ($tName -eq "read_file") {
+                    $nonSelfToolCalls++
                     $rfPath = Unwrap-Arg $tArgs.Path
                     if (-not [string]::IsNullOrWhiteSpace($rfPath)) {
                         $readFileCalls.Add([pscustomobject]@{ step_index = $stepIdx; path = $rfPath })
                     }
                 }
                 elseif ($tName -notin @("read_file", "update_focus", "update_steps")) {
+                    $nonSelfToolCalls++
                     $argsPreview = ""
                     if ($null -ne $tArgs) {
                         try {
@@ -500,6 +525,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
         }
     }
     elseif ($stepType -eq "GENERIC") {
+        $genericStepCount++
         $contentStr = [string]$entry.content
         $hasJsonExitCode = ($null -ne $entry.PSObject.Properties['exit_code'] -and $null -ne $entry.exit_code)
         $jsonExitCode = if ($hasJsonExitCode) { [int]$entry.exit_code } else { $null }
@@ -564,6 +590,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
                     $cmdObj.exit_code = $code
                     $cmdObj.exit_info = "exit code $code"
                     if ($code -ne 0) {
+                        $recordedNonZeroCmd = $true
                         $problemSteps.Add([pscustomobject]@{
                             line = $lineNum
                             step_index = $stepIdx
@@ -763,13 +790,46 @@ $resolvedProblems = @($problemSteps | Where-Object {
 })
 foreach ($rp in $resolvedProblems) { [void]$problemSteps.Remove($rp) }
 
-# Linked storage: genuine child conversations (subagents/workflow agents) keep their own
-# storage folders, separate @[Side question] peer chats are noted separately, internal
-# /finalize Stage 3 auditors are skipped, and user-uploaded temp media lives in tempmediaStorage.
+# Format-drift canaries: fail loudly if transcript structure stops matching expected patterns
+$nonSelfCompletedCmds = 0
+$recognizedCmdOutcomes = 0
+foreach ($c in $commandsRun) {
+    if ($c.command -match 'extract_session\.ps1') { continue }
+    if ($c.result_step -ge 0 -and $c.exit_info -notmatch '^backgrounded' -and $c.exit_info -notmatch '^status:') {
+        $nonSelfCompletedCmds++
+        if ($null -ne $c.exit_code) { $recognizedCmdOutcomes++ }
+    }
+}
+if ($parseErrorCount -gt 0) {
+    $canaryWarnings.Add("$parseErrorCount malformed JSON line(s) encountered in transcript.jsonl; transcript integrity cannot be guaranteed.")
+}
+if ($totalTranscriptLines -gt 0 -and $userTurns.Count -eq 0 -and $assistantReplies.Count -eq 0) {
+    $canaryWarnings.Add("Transcript has $totalTranscriptLines line(s) but 0 recognized USER_INPUT/PLANNER_RESPONSE entries — Antigravity transcript schema may have changed.")
+}
+if ($userTurns.Count -gt 0 -and $nonEmptyUserTurns -eq 0) {
+    $canaryWarnings.Add("All $($userTurns.Count) USER_INPUT step(s) produced empty content after parsing — user turn schema may have changed.")
+}
+if ($nonSelfToolCalls -ge 2 -and $genericStepCount -eq 0) {
+    $canaryWarnings.Add("$nonSelfToolCalls tool call(s) found in PLANNER_RESPONSE but 0 GENERIC result steps — tool result schema may have changed.")
+}
+if ($nonSelfCompletedCmds -ge 1 -and $recognizedCmdOutcomes -eq 0) {
+    $canaryWarnings.Add("$nonSelfCompletedCmds completed shell command(s) ran, but 0 command exit statuses matched — exit-code format may have changed.")
+}
+
+# Linked storage: genuine child (and depth-2 grandchild) conversations (subagents/workflow agents)
+# keep their own storage folders, separate @[Side question] / @[conversation] / rootConversationId
+# peer chats are noted separately, internal /finalize Stage 3 auditors are skipped, and user-uploaded
+# temp media lives in tempmediaStorage.
 $brainRoot = Split-Path -Parent $brainDirFull
 $ownId = (Split-Path -Leaf $brainDirFull).ToLowerInvariant()
-$parentCreated = (Get-Item -LiteralPath $brainDirFull).CreationTimeUtc.AddSeconds(-60)
+$parentCreated = $null
+try {
+    $parentCreated = (Get-Item -LiteralPath $brainDirFull -ErrorAction Stop).CreationTimeUtc.AddSeconds(-60)
+} catch {
+    $canaryWarnings.Add("Could not read creation time of conversation directory ($brainDirFull); disabling age-based linked-chat filtering to fail closed.")
+}
 $linkedChildren = New-Object System.Collections.Generic.List[object]
+$linkedGrandchildCount = 0
 $linkedPeers = New-Object System.Collections.Generic.List[object]
 $rawAll = if ($hasFullTranscript) { [System.IO.File]::ReadAllText($transcriptFullPath) } else { [System.IO.File]::ReadAllText($transcriptPath) }
 $rawAllLower = $rawAll.ToLowerInvariant()
@@ -785,16 +845,17 @@ foreach ($m in [regex]::Matches($rawAllLower, "@\[side question \(conversation (
 foreach ($m in [regex]::Matches($rawAllLower, "is a \[conversation\]:(?:\\n|\s)+conversation id:\s*($guidPattern)")) {
     $sideQuestionIds[$m.Groups[1].Value] = $true
 }
-foreach ($m in [regex]::Matches($rawAllLower, '"rootconversationid"\s*:\s*"(' + $guidPattern + ')"')) {
+foreach ($m in [regex]::Matches($rawAllLower, '\\?"rootconversationid\\?"\s*:\s*\\?"(' + $guidPattern + ')\\?"')) {
     $sideQuestionIds[$m.Groups[1].Value] = $true
 }
-$launchedChildIds = @{}
-foreach ($pat in @(
+$launchedPatterns = @(
     "\[agent:[^\]]+\][^\r\n]{0,200}\(($guidPattern)\)",
-    "conversationid[`"\\\s:=]+($guidPattern)",
+    "(?<![a-z0-9_])conversationid[`"\\\s:=]+($guidPattern)",
     "failed to run agent [\\`"]*($guidPattern)",
     "agent [\\`"]*($guidPattern)[\\`"]*:"
-)) {
+)
+$launchedChildIds = @{}
+foreach ($pat in $launchedPatterns) {
     foreach ($m in [regex]::Matches($rawAllLower, $pat)) {
         $launchedChildIds[$m.Groups[1].Value] = $true
     }
@@ -803,37 +864,93 @@ $finalizeAuditorIds = @{}
 foreach ($m in [regex]::Matches($rawAllLower, "(?:transcript fidelity auditor|cold-reader & reality auditor)[^\r\n]{0,120}\(($guidPattern)\)")) {
     $finalizeAuditorIds[$m.Groups[1].Value] = $true
 }
-foreach ($gid in $guidSet.Keys) {
+
+$seenLinkedIds = @{ $ownId = $true }
+$linkedQueue = New-Object System.Collections.Generic.Queue[object]
+foreach ($gid in ($guidSet.Keys | Sort-Object)) {
+    $linkedQueue.Enqueue([pscustomobject]@{ id = $gid; depth = 1 })
+}
+$linkedScanned = 0
+while ($linkedQueue.Count -gt 0) {
+    $item = $linkedQueue.Dequeue()
+    $gid = $item.id
+    $depth = $item.depth
+    if ($seenLinkedIds.ContainsKey($gid)) { continue }
+    $seenLinkedIds[$gid] = $true
     if ($finalizeAuditorIds.ContainsKey($gid)) { continue }
     $cdir = Join-Path $brainRoot $gid
-    if (Test-Path -LiteralPath $cdir -PathType Container) {
-        $created = (Get-Item -LiteralPath $cdir).CreationTimeUtc
-        if ($created -ge $parentCreated) {
-            $isFinalizeChild = $false
-            $isIndependentUserChat = $false
+    if (-not (Test-Path -LiteralPath $cdir -PathType Container)) { continue }
+
+    $created = $null
+    try {
+        $created = (Get-Item -LiteralPath $cdir -ErrorAction Stop).CreationTimeUtc
+    } catch {
+        $canaryWarnings.Add("Could not read creation time of candidate linked conversation $gid ($cdir); inspecting rather than skipping.")
+    }
+    if ($null -ne $parentCreated -and $null -ne $created -and $created -lt $parentCreated) { continue }
+
+    $isFinalizeChild = $false
+    $isIndependentUserChat = $false
+    try {
+        $ct = Join-Path $cdir ".system_generated\logs\transcript.jsonl"
+        if (Test-Path -LiteralPath $ct) {
+            $firstLine = Get-Content -LiteralPath $ct -TotalCount 1 -ErrorAction Stop
+            if ($firstLine -match 'Transcript Fidelity & Omission Auditor|Cold-Reader, Reality & Asset Auditor|FINALIZE_INTERNAL_AUDITOR') {
+                $isFinalizeChild = $true
+            } elseif ($firstLine -match '"source"\s*:\s*"USER_EXPLICIT"' -and $firstLine -match '"type"\s*:\s*"USER_INPUT"') {
+                $isIndependentUserChat = $true
+            }
+        }
+    } catch { }
+    if ($isFinalizeChild) { continue }
+    if ($depth -eq 1 -and ($sideQuestionIds.ContainsKey($gid) -or $isIndependentUserChat) -and -not $launchedChildIds.ContainsKey($gid)) {
+        $linkedPeers.Add([pscustomobject]@{ id = $gid; path = $cdir })
+        continue
+    }
+
+    $linkedScanned++
+    if ($linkedScanned -gt 60) {
+        $canaryWarnings.Add("Linked-storage scan capped at 60 child conversations; deeper children could not be verified.")
+        break
+    }
+
+    $listing = "not inspectable from sandbox (Stage 3 host checks it)"
+    try {
+        $cf = @(Get-ChildItem -LiteralPath $cdir -Recurse -File -Force -ErrorAction Stop |
+            Where-Object { $_.FullName.Substring($cdir.Length).TrimStart('\', '/') -notmatch '^(?:\.system_generated|\.tempmediaStorage)(?:[/\\]|$)' })
+        $listing = if ($cf.Count -eq 0) { "no user files" } else { "$($cf.Count) file(s): " + (($cf | Select-Object -First 10 | ForEach-Object { $_.FullName }) -join '; ') }
+    } catch { }
+    $linkedChildren.Add([pscustomobject]@{ id = $gid; depth = $depth; path = $cdir; listing = $listing })
+    if ($depth -gt 1) { $linkedGrandchildCount++ }
+
+    # Bounded depth-2 traversal matching audit_workflow.py
+    if ($depth -lt 2) {
+        $childT = Join-Path $cdir ".system_generated\logs\transcript_full.jsonl"
+        if (-not (Test-Path -LiteralPath $childT -PathType Leaf)) {
+            $childT = Join-Path $cdir ".system_generated\logs\transcript.jsonl"
+        }
+        if (Test-Path -LiteralPath $childT -PathType Leaf) {
             try {
-                $ct = Join-Path $cdir ".system_generated\logs\transcript.jsonl"
-                if (Test-Path -LiteralPath $ct) {
-                    $firstLine = Get-Content -LiteralPath $ct -TotalCount 1 -ErrorAction Stop
-                    if ($firstLine -match 'Transcript Fidelity & Omission Auditor|Cold-Reader, Reality & Asset Auditor|FINALIZE_INTERNAL_AUDITOR') {
-                        $isFinalizeChild = $true
-                    } elseif ($firstLine -match '"source"\s*:\s*"USER_EXPLICIT"' -and $firstLine -match '"type"\s*:\s*"USER_INPUT"') {
-                        $isIndependentUserChat = $true
+                $fs = [System.IO.File]::OpenRead($childT)
+                try {
+                    $maxBytes = [Math]::Min($fs.Length, 5 * 1024 * 1024)
+                    $buf = New-Object byte[] $maxBytes
+                    $readN = $fs.Read($buf, 0, $maxBytes)
+                    $childRaw = [System.Text.Encoding]::UTF8.GetString($buf, 0, $readN).ToLowerInvariant()
+                } finally {
+                    $fs.Dispose()
+                }
+                $gcSet = @{}
+                foreach ($pat in $launchedPatterns) {
+                    foreach ($m in [regex]::Matches($childRaw, $pat)) {
+                        $gcid = $m.Groups[1].Value
+                        if (-not $seenLinkedIds.ContainsKey($gcid)) { $gcSet[$gcid] = $true }
                     }
                 }
+                foreach ($gcid in ($gcSet.Keys | Sort-Object)) {
+                    $linkedQueue.Enqueue([pscustomobject]@{ id = $gcid; depth = ($depth + 1) })
+                }
             } catch { }
-            if ($isFinalizeChild) { continue }
-            if (($sideQuestionIds.ContainsKey($gid) -or $isIndependentUserChat) -and -not $launchedChildIds.ContainsKey($gid)) {
-                $linkedPeers.Add([pscustomobject]@{ id = $gid; path = $cdir })
-                continue
-            }
-            $listing = "not inspectable from sandbox (Stage 3 host checks it)"
-            try {
-                $cf = @(Get-ChildItem -LiteralPath $cdir -Recurse -File -Force -ErrorAction Stop |
-                    Where-Object { $_.FullName.Substring($cdir.Length).TrimStart('\', '/') -notmatch '^(?:\.system_generated|\.tempmediaStorage)(?:[/\\]|$)' })
-                $listing = if ($cf.Count -eq 0) { "no user files" } else { "$($cf.Count) file(s): " + (($cf | Select-Object -First 10 | ForEach-Object { $_.FullName }) -join '; ') }
-            } catch { }
-            $linkedChildren.Add([pscustomobject]@{ id = $gid; path = $cdir; listing = $listing })
         }
     }
 }
@@ -873,7 +990,11 @@ $brainArtifacts = New-Object System.Collections.Generic.List[object]
 $brainUploads = New-Object System.Collections.Generic.List[object]
 $brainScratch = New-Object System.Collections.Generic.List[object]
 
-$allBrainFiles = Get-ChildItem -LiteralPath $brainDirFull -Recurse -File -Force -ErrorAction SilentlyContinue
+$brainScanErr = @()
+$allBrainFiles = Get-ChildItem -LiteralPath $brainDirFull -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable brainScanErr
+if ($brainScanErr.Count -gt 0) {
+    $canaryWarnings.Add("Brain directory inventory encountered $($brainScanErr.Count) read/access error(s); ephemeral storage listing may be incomplete.")
+}
 foreach ($f in $allBrainFiles) {
     $rel = $f.FullName.Substring($brainDirFull.Length).TrimStart('\', '/')
     if ($rel -match '^(?:\.system_generated|\.tempmediaStorage)(?:[/\\]|$)' -or $f.Name -like "_finalize_*") { continue }
@@ -1084,8 +1205,16 @@ function Build-ExtractMarkdown {
     [void]$sb.AppendLine("- **Transcript (full):** ``$transcriptFullPath`` (exists: $hasFullTranscript)")
     [void]$sb.AppendLine("- **Transcript Snapshot:** $totalTranscriptLines lines (last step_index: $lastStepIndex, extracted_utc: $extractedAtUtc)")
     [void]$sb.AppendLine("- **Suggested Save Directory:** ``$suggestedSaveDir``")
-    [void]$sb.AppendLine("- **Stats:** $totalSteps total steps | $($userTurns.Count) user turns | $($qaExchanges.Count) Q&A exchanges | $($assistantReplies.Count) assistant replies | $($writtenFiles.Count) file write/edit calls | $($commandsRun.Count) shell commands | $($webSearches.Count) web searches | $($systemEvents.Count) system events | $($problemSteps.Count) errors/non-zero/non-DONE steps | $($truncatedSteps.Count) truncated lines")
+    [void]$sb.AppendLine("- **Stats:** $totalSteps total steps | $($userTurns.Count) user turns | $($qaExchanges.Count) Q&A exchanges | $($assistantReplies.Count) assistant replies | $($writtenFiles.Count) file write/edit calls | $($commandsRun.Count) shell commands | $($webSearches.Count) web searches | $($systemEvents.Count) system events | $($problemSteps.Count) errors/non-zero/non-DONE steps | $($truncatedSteps.Count) truncated lines | $($canaryWarnings.Count) format canaries")
     [void]$sb.AppendLine("")
+
+    if ($canaryWarnings.Count -gt 0) {
+        [void]$sb.AppendLine("## 0. Format-Drift / Parser Canaries")
+        foreach ($cw in $canaryWarnings) {
+            [void]$sb.AppendLine("- **WARNING:** $cw")
+        }
+        [void]$sb.AppendLine("")
+    }
 
     [void]$sb.AppendLine("## 1. Workspace & Save Target")
     foreach ($wi in $workspaceInfo) { [void]$sb.AppendLine($wi) }
@@ -1135,7 +1264,8 @@ function Build-ExtractMarkdown {
         [void]$sb.AppendLine("- None detected.")
     } else {
         foreach ($lc in $linkedChildren) {
-            [void]$sb.AppendLine("- Subagent/workflow child ``$($lc.id)`` (``$($lc.path)``): $($lc.listing)")
+            $lcRole = if ($lc.depth -gt 1) { "Subagent/workflow grandchild" } else { "Subagent/workflow child" }
+            [void]$sb.AppendLine("- $lcRole ``$($lc.id)`` (``$($lc.path)``): $($lc.listing)")
         }
         foreach ($lp in $linkedPeers) {
             [void]$sb.AppendLine("- Referenced peer ``@[Side question]`` chat ``$($lp.id)`` (separate conversation, not a subagent child of this chat)")
@@ -1179,14 +1309,20 @@ function Build-ExtractMarkdown {
         foreach ($qa in $qaExchanges) {
             $tNote = if ($qa.truncated) { " **[TRUNCATED — check line $($qa.line) of transcript_full.jsonl]**" } else { "" }
             [void]$sb.AppendLine("### Q Step $($qa.question_step) -> A Step $($qa.answer_step) (line $($qa.line))$tNote")
-            if (-not [string]::IsNullOrWhiteSpace($qa.questions_raw)) {
+            if ($null -ne $qa.questions_raw) {
                 try {
-                    $qParsed = $qa.questions_raw | ConvertFrom-Json -Depth 10
-                    $qIdx = 1
-                    [void]$sb.AppendLine("**Questions Asked:**")
-                    foreach ($qObj in @($qParsed)) {
-                        [void]$sb.AppendLine("- **Q${qIdx}:** $($qObj.question)")
-                        $qIdx++
+                    $qParsed = if ($qa.questions_raw -is [string]) {
+                        if (-not [string]::IsNullOrWhiteSpace($qa.questions_raw)) { $qa.questions_raw | ConvertFrom-Json -Depth 10 } else { $null }
+                    } else {
+                        $qa.questions_raw
+                    }
+                    if ($null -ne $qParsed) {
+                        $qIdx = 1
+                        [void]$sb.AppendLine("**Questions Asked:**")
+                        foreach ($qObj in @($qParsed)) {
+                            [void]$sb.AppendLine("- **Q${qIdx}:** $($qObj.question)")
+                            $qIdx++
+                        }
                     }
                 } catch {
                     # Fallback if questions_raw was malformed
@@ -1333,9 +1469,12 @@ $summaryObj = [pscustomobject]@{
     brainUploadsCount = $brainUploads.Count
     brainScratchCount = $brainScratch.Count
     linkedChildConversations = $linkedChildren.Count
+    linkedGrandchildConversations = $linkedGrandchildCount
     linkedPeerSideQuestions = $linkedPeers.Count
     tempMediaReferences = $tempMediaRefs.Count
     scopedReadAuditCount = $scopedReadAudit.Count
+    formatCanaryCount = $canaryWarnings.Count
+    formatCanaryWarnings = @($canaryWarnings)
 }
 
 ConvertTo-Json -InputObject $summaryObj -Depth 4

@@ -13,6 +13,8 @@ $auditScript = Join-Path $pluginRoot "skills\finalize\scripts\audit_workflow.py"
 $skillDoc = Join-Path $pluginRoot "skills\finalize\SKILL.md"
 $templateDoc = Join-Path $pluginRoot "skills\finalize\references\output-template.md"
 $licenseDoc = Join-Path $pluginRoot "LICENSE"
+$realFixture = Join-Path $pluginRoot "tests\fixtures\redacted_real_transcript.jsonl"
+$realFixtureFull = Join-Path $pluginRoot "tests\fixtures\redacted_real_transcript_full.jsonl"
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -29,18 +31,22 @@ Assert-True (Test-Path -LiteralPath $auditScript) "audit_workflow.py missing"
 Assert-True (Test-Path -LiteralPath $skillDoc) "SKILL.md missing"
 Assert-True (Test-Path -LiteralPath $templateDoc) "output-template.md missing"
 Assert-True (Test-Path -LiteralPath $licenseDoc) "LICENSE missing"
+Assert-True (Test-Path -LiteralPath $realFixture) "redacted_real_transcript.jsonl fixture missing"
+Assert-True (Test-Path -LiteralPath $realFixtureFull) "redacted_real_transcript_full.jsonl fixture missing"
 if ($manifest.logo) {
     $logoPath = Join-Path $pluginRoot $manifest.logo
     Assert-True (Test-Path -LiteralPath $logoPath) "Manifest logo missing: $logoPath"
 }
-Write-Output "PASS [1/2]: plugin.json (v$($manifest.version)) and bundle layout valid"
+Write-Output "PASS [1/4]: plugin.json (v$($manifest.version)) and bundle layout valid"
 
 # 2. Synthetic regression suite for extract_session.ps1
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("session_finalizer_test_" + [guid]::NewGuid().ToString("N"))
 $tmpParent = Join-Path $tmpRoot "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 $tmpPeer = Join-Path $tmpRoot "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 $tmpMentionPeer = Join-Path $tmpRoot "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+$tmpRootPeer = Join-Path $tmpRoot "99999999-9999-9999-9999-999999999999"
 $tmpChild = Join-Path $tmpRoot "cccccccc-cccc-cccc-cccc-cccccccccccc"
+$tmpGrandchild = Join-Path $tmpRoot "ffffffff-ffff-ffff-ffff-ffffffffffff"
 $tmpAuditor = Join-Path $tmpRoot "dddddddd-dddd-dddd-dddd-dddddddddddd"
 $tmpWs = Join-Path $tmpRoot "sample_workspace"
 
@@ -53,7 +59,9 @@ try {
         "$tmpRoot\tempmediaStorage", `
         "$tmpPeer\.system_generated\logs", `
         "$tmpMentionPeer\.system_generated\logs", `
+        "$tmpRootPeer\.system_generated\logs", `
         "$tmpChild\.system_generated\logs", `
+        "$tmpGrandchild\.system_generated\logs", `
         "$tmpAuditor\.system_generated\logs", `
         "$tmpAuditor\.tempmediaStorage", `
         "$tmpWs" | Out-Null
@@ -71,8 +79,11 @@ try {
     Set-Content -Path "$tmpPeer\.system_generated\logs\transcript.jsonl" -Value (@{content="@[Quote] peer chat"} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpMentionPeer\.system_generated\logs\transcript.jsonl" -Value (@{source="USER_EXPLICIT";type="USER_INPUT";content="<USER_REQUEST>unrelated user chat</USER_REQUEST>"} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpMentionPeer\peer_only.png" -Value "peer_img"
-    Set-Content -Path "$tmpChild\.system_generated\logs\transcript.jsonl" -Value (@{content="Generate image"} | ConvertTo-Json -Compress)
+    Set-Content -Path "$tmpRootPeer\.system_generated\logs\transcript.jsonl" -Value (@{content="Root peer chat"} | ConvertTo-Json -Compress)
+    Set-Content -Path "$tmpChild\.system_generated\logs\transcript.jsonl" -Value (@{content="Generate image; spawned conversationId: `"ffffffff-ffff-ffff-ffff-ffffffffffff`""} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpChild\generated.png" -Value "png"
+    Set-Content -Path "$tmpGrandchild\.system_generated\logs\transcript.jsonl" -Value (@{content="Grandchild worker"} | ConvertTo-Json -Compress)
+    Set-Content -Path "$tmpGrandchild\grandchild_out.png" -Value "gc_png"
     Set-Content -Path "$tmpAuditor\.system_generated\logs\transcript.jsonl" -Value (@{content="You are an independent, skeptical **Transcript Fidelity & Omission Auditor**."} | ConvertTo-Json -Compress)
     Set-Content -Path "$tmpAuditor\.tempmediaStorage\auditor_cache.png" -Value "cache"
 
@@ -82,7 +93,7 @@ try {
     $cronTask = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/task-57"
     $tLines = @(
         # Step 0: User turn referencing peer side question + @[conversation] peer + tempmediaStorage edge cases (incl. non-existent prose) + prose spoof attempt for task-open-5
-        (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:00Z";content="<USER_REQUEST>@[Side question (conversation bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb): Side] @[conversation:`"Other`"] is a [Conversation]:`nConversation ID: eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee check tempmediaStorage\n and .tempmediaStorage/nope.png and tempmediaStorage/fake_not_on_disk.png and tempmediaStorage/valid_pic.png and tempmediaStorage/My Shot (1).png and note task-open-5 finished in prose</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 6),
+        (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-25T00:00:00Z";content="<USER_REQUEST>@[Side question (conversation bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb): Side] @[conversation:`"Other`"] is a [Conversation]:`nConversation ID: eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee {`"rootConversationId`":`"99999999-9999-9999-9999-999999999999`"} check tempmediaStorage\n and .tempmediaStorage/nope.png and tempmediaStorage/fake_not_on_disk.png and tempmediaStorage/valid_pic.png and tempmediaStorage/My Shot (1).png and note task-open-5 finished in prose</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 6),
         # Step 1: Planner launching read_file, 4 commands (one fails out of order ahead of read_file), 3 schedules (manage_task, fired timer, active cron), workflows, manage_task
         (@{step_index=1;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-25T00:00:01Z";model="test";content="Running tools";tool_calls=@(
             @{name="read_file";args=@{Path="$tmpWs\inside.txt"}},
@@ -169,8 +180,10 @@ try {
     Assert-True ($summary.transcriptLines -eq 23) "Summary transcriptLines mismatch: $($summary.transcriptLines)"
     Assert-True ($sec2 -notmatch "should_skip\.png") ".tempmediaStorage leaked into Section 2"
     Assert-True ($summary.tempMediaReferences -eq 2 -and $sec2 -match "valid_pic\.png" -and $sec2 -match "My Shot \(1\)\.png" -and $sec2 -notmatch "nope\.png" -and $sec2 -notmatch "fake_not_on_disk\.png") "tempMediaReferences disk filter failed"
-    Assert-True ($summary.linkedPeerSideQuestions -eq 2) "Expected 2 peer conversations (Side question + @[conversation]), got $($summary.linkedPeerSideQuestions)"
-    Assert-True ($summary.linkedChildConversations -eq 1) "Expected 1 real subagent child (skipping auditor & peers), got $($summary.linkedChildConversations)"
+    Assert-True ($summary.linkedPeerSideQuestions -eq 3) "Expected 3 peer conversations (Side question + @[conversation] + rootConversationId), got $($summary.linkedPeerSideQuestions)"
+    Assert-True ($summary.linkedChildConversations -eq 2) "Expected 2 real subagent children (1 child + 1 grandchild, skipping auditor & peers), got $($summary.linkedChildConversations)"
+    Assert-True ($summary.linkedGrandchildConversations -eq 1 -and $sec2 -match "Subagent/workflow grandchild.*ffffffff-ffff-ffff-ffff-ffffffffffff.*grandchild_out\.png") "Depth-2 grandchild detection missing"
+    Assert-True ($summary.formatCanaryCount -eq 0 -and $fullMd -notmatch "Format-Drift / Parser Canaries") "Clean synthetic transcript tripped format canaries: $($summary.formatCanaryWarnings -join '; ')"
     Assert-True ($summary.scopedReadAuditCount -eq 3) "Expected 3 scoped read_file audit hits, got $($summary.scopedReadAuditCount)"
     Assert-True ($readAuditBlock -match "outside_note\.txt.*outside-workspace, 2 reads") "Outside-workspace deduped read missing from Read Scope Audit"
     Assert-True ($readAuditBlock -match "outside_photo\.png.*outside-workspace, non-upload-media") "Outside non-upload media read missing from Read Scope Audit"
@@ -194,7 +207,41 @@ try {
     Assert-True ($sec3Full -match "media_1\.png" -and $sec3Full -match "media_4\.png" -and $sec3Full -match "keep_notes\.txt") "Full extract Section 3 lost attachment paths"
     Assert-True ($sec3S1 -match "\[excerpted \d+ chars" -and $sec3S1 -match "LONG_TAIL_MARKER_V050" -and ($s1Md -notmatch "(\r?\n[ \t]*){3,}")) "Stage 1 compact user-turn cap or blank-line squeeze failed"
 
-    Write-Output "PASS [2/2]: all 27 synthetic extract_session.ps1 regression assertions passed!"
+    Write-Output "PASS [2/4]: all 29 synthetic extract_session.ps1 regression assertions passed!"
+
+    # 3. Format-drift canary positive test (malformed JSON + unrecognized command exit format)
+    $tmpDrift = Join-Path $tmpRoot "12121212-1212-4000-8000-121212121212"
+    New-Item -ItemType Directory -Force -Path "$tmpDrift\.system_generated\logs" | Out-Null
+    $driftLines = @(
+        (@{step_index=0;source="USER_EXPLICIT";type="USER_INPUT";status="DONE";created_at="2026-12-27T00:00:00Z";content="<USER_REQUEST>run checks</USER_REQUEST>"} | ConvertTo-Json -Compress -Depth 4),
+        (@{step_index=1;source="MODEL";type="PLANNER_RESPONSE";status="DONE";created_at="2026-12-27T00:00:01Z";model="test";tool_calls=@(@{name="run_command";args=@{CommandLine="pytest";toolSummary="Run pytest"}})} | ConvertTo-Json -Compress -Depth 6),
+        (@{step_index=2;source="MODEL";type="GENERIC";status="DONE";created_at="2026-12-27T00:00:02Z";content="Finished (rc=1)"} | ConvertTo-Json -Compress -Depth 4),
+        "{broken json line"
+    )
+    Set-Content -Path "$tmpDrift\.system_generated\logs\transcript.jsonl" -Value $driftLines -Encoding UTF8
+    $driftJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File $extractScript -BrainDir $tmpDrift
+    Assert-True ($LASTEXITCODE -eq 0) "extract_session.ps1 failed on drift test"
+    $driftSum = $driftJson | ConvertFrom-Json
+    $driftFull = Get-Content -Raw -LiteralPath "$tmpDrift\scratch\_finalize_extract.md"
+    $driftS1 = Get-Content -Raw -LiteralPath "$tmpDrift\scratch\_finalize_stage1_index.md"
+    Assert-True ($driftSum.formatCanaryCount -ge 2) "Expected >=2 format canaries (malformed JSON + unrecognized exit), got $($driftSum.formatCanaryCount)"
+    Assert-True ($driftFull -match "## 0\. Format-Drift / Parser Canaries" -and $driftS1 -match "## 0\. Format-Drift / Parser Canaries") "Section 0 canary banner missing"
+    Write-Output "PASS [3/4]: format-drift parser canaries fired cleanly ($($driftSum.formatCanaryCount) warnings)"
+
+    # 4. Redacted real-transcript fixture test (compact JSON-encoded args + full native-array ask_question hydration)
+    $tmpReal = Join-Path $tmpRoot "00000000-0000-4000-8000-000000000001"
+    New-Item -ItemType Directory -Force -Path "$tmpReal\.system_generated\logs" | Out-Null
+    Copy-Item -LiteralPath $realFixture -Destination "$tmpReal\.system_generated\logs\transcript.jsonl"
+    Copy-Item -LiteralPath $realFixtureFull -Destination "$tmpReal\.system_generated\logs\transcript_full.jsonl"
+    $realJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File $extractScript -BrainDir $tmpReal
+    Assert-True ($LASTEXITCODE -eq 0) "extract_session.ps1 failed on redacted real fixture"
+    $realSum = $realJson | ConvertFrom-Json
+    $realFull = Get-Content -Raw -LiteralPath "$tmpReal\scratch\_finalize_extract.md"
+    Assert-True ($realSum.formatCanaryCount -eq 0) "Redacted real fixture tripped canaries: $($realSum.formatCanaryWarnings -join '; ')"
+    Assert-True ($realSum.qaExchanges -eq 1 -and $realFull -match "Which target should we deploy to\?" -and $realFull -match "Keep default") "ask_question native-array hydration failed on redacted real fixture"
+    Assert-True ($realFull -match "RUN_COMMAND_NONZERO, status: \*\*EXIT_1\*\*") "Structured exit_code=1 missed in redacted real fixture"
+    Assert-True ($realFull -match "write_file, OK\): ``C:\\Users\\dev\\workspace\\notes\.md``") "write_file Created file. match failed in redacted real fixture"
+    Write-Output "PASS [4/4]: redacted real-transcript fixture passed (0 canaries, Q&A hydrated, exit_code & write_file matched)"
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpRoot

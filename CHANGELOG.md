@@ -2,6 +2,26 @@
 
 All notable changes to **`session-finalizer`** (`/finalize`) are documented in this file.
 
+## [0.5.1] - 2026-12-27
+*Fail-closed hardening, format-drift canaries, real-transcript fidelity fixes, and Stage 1/Stage 3 parity.*
+
+### Added
+- **Format-drift parser canaries (`extract_session.ps1`, `audit_workflow.py`):** Both Stage 1 (`## 0. Format-Drift / Parser Canaries` + `formatCanaryCount`) and Stage 3 (`check_transcript_canaries()`) now fail loudly when Antigravity's transcript schema stops matching expected patterns (malformed JSON lines, non-empty transcripts with zero recognized `USER_INPUT`/`PLANNER_RESPONSE` entries, tool calls with zero `GENERIC` results, or completed non-self shell commands with zero recognized exit statuses), surfacing as hard `host_blockers` in Stage 3.
+- **Configurable Stage 3 `max_tokens` budget guard (`audit_workflow.py`, `SKILL.md`, `README.md`):** Added `max_tokens` (default `3_000_000` total tokens per round, accounting for cached prompt prefix reads; overrideable via `Args.max_tokens`) alongside `max_agents=4` and `max_seconds=1800`, and included `auditor_max_tokens` and `audit_tokens_used` in the Stage 3 JSON output.
+- **Redacted real-transcript regression fixture & Stage 1/Stage 3 parity tests (`tests/fixtures/`, `tests/test_extract.ps1`, `tests/test_audit_workflow.py`):** Added redacted compact + full real-format Antigravity transcript fixtures covering JSON-string-encoded vs. native `tool_calls[].args`, `Created At:`/`Completed At:` headers, `ask_question` hydration, `SYSTEM_MESSAGE`, and structured `exit_code`s, plus cross-script linked-storage parity assertions.
+
+### Fixed
+- **Stale-extract blind spots & compact JSON-arg unwrapping (`audit_workflow.py`):** `check_extract_freshness()` now flags `ask_question`, `send_message`, and non-audit `run_workflow` calls occurring after the Stage 1 snapshot, unwraps compact `transcript.jsonl` JSON-encoded `tool_calls[].args` (`unwrap_transcript_arg()`), fails closed on read errors or malformed JSON lines after the snapshot, and replaces the loose `"extract_session.ps1"` substring check with quote-aware `is_sole_extract_command()` (preserving multi-workspace `-WorkspacePath "ws1;ws2"` while blocking chained commands or `-Command`/`$(...)` injection).
+- **Fail-closed storage inventory (`audit_workflow.py`, `extract_session.ps1`):** `dir_birth_time()` now returns `None` instead of `0.0` on stat failure (preventing unreadable child conversations from being misclassified as older chats and skipped); `scan_dir_assets()` and `scan_linked_storage()` capture `os.walk` / stat / child-transcript / 60-child-cap errors into `host_blockers`; `extract_session.ps1` surfaces `Get-ChildItem` brain-scan errors and failed `transcript_full.jsonl` hydration loads as Section 0 canaries.
+- **Empty-blocker `NOT_SAFE_TO_DELETE` anomaly (`audit_workflow.py`, `SKILL.md`):** When an auditor returns `safe_to_delete=false` with all finding arrays empty, `compute_verdict_summary()` now injects an explicit actionable `host_blocker` so `NOT_SAFE_TO_DELETE` never reports `blocking_count: 0`.
+- **Honest audit stamp labeling (`audit_workflow.py`, `SKILL.md`, `output-template.md`, `README.md`):** Renamed the 16-hex LF-normalized stamp hash from `Content SHA-256` to `Body fingerprint (16-hex LF)` (emitting `body_fingerprint` alongside backwards-compatible `markdown_sha256` alias) and updated docs to accurately describe its normalization rather than claiming raw-file SHA-256 verifiability.
+- **`ask_question` hydration from `transcript_full.jsonl` (`extract_session.ps1`):** Fixed a real-transcript bug where hydrating a truncated `ask_question` turn received `questions` as a native array of objects rather than a JSON string, causing `**Questions Asked:**` to be silently dropped.
+- **Stage 1 / Stage 3 linked-storage parity & `rootConversationId` boundary bug (`audit_workflow.py`, `extract_session.ps1`):** Ported `rootConversationId` peer-chat detection (including JSON-escaped `\"rootConversationId\"` inside transcript strings) into `audit_workflow.py`, fixed a latent boundary bug where `conversationid` without a leading negative lookbehind matched `rootConversationId` as a launched child and overrode peer classification in both scripts, and ported bounded depth-2 grandchild traversal + 60-child cap into `extract_session.ps1` so both stages agree identically.
+- **1-line transcript scalar-unwrapping bug (`extract_session.ps1`):** Wrapped `Get-Content` transcript reads in `@(...)` so 1-line `transcript.jsonl` / `transcript_full.jsonl` files aren't unwrapped to a scalar `[string]` where `$lines[0]` indexed `'{'` instead of line 0.
+
+### Improved
+- **Tighter trigger guard & honest `pro`-tier documentation (`SKILL.md`, `README.md`, `audit_workflow.py`):** Explicitly excluded self-audit/plugin-edit requests from triggering `/finalize`, trimmed redundant workflow prose from the always-loaded skill `description`, removed the unused `_test_model` fallback, documented direct `python tests/test_audit_workflow.py` execution, and hedged the unverified `"pro" = first-party Gemini` wording.
+
 ## [0.5.0] - 2026-12-27
 *First public release (`0.x` preview) — payload/token scaling fixes, deterministic read-scope auditing, and public documentation.*
 
@@ -75,7 +95,7 @@ All notable changes to **`session-finalizer`** (`/finalize`) are documented in t
 - **Whole-folder disposables & batched screenshot handling:** `user_disposable_files` now supports directory prefixes (e.g., `"scratch/"`, `".user_uploaded/"`) with SHA-256 deduplication; `compact_storage_for_prompt()` batches >8 uploaded screenshots into one concise entry; `output-template.md` moves >10 undownloaded files into a bottom `## Appendix: Ephemeral File Inventory` to preserve the 10-second top-layer glance.
 - **Media & quota discipline + Stage 1 compactness:** Guided Transcript Auditors to avoid bulk-reading superseded screenshots at high resolution and to avoid defensive legalistic nitpicks; shrunk `_finalize_stage1_index.md` via directory-header deduping, >12 screenshot batching, and omitting passing command output tails (while keeping `_finalize_extract.md` lossless).
 
-## [0.1.1] - 2026-12-24
+## [0.1.5] - 2026-12-24
 *Independent audit, verdict-ceiling bug fixes, and vault-ready metadata.*
 
 ### Fixed

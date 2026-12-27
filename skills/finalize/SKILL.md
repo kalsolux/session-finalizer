@@ -5,12 +5,10 @@ description: >-
   end of a conversation to distill, archive, or formally audit the whole session
   into a durable Markdown record. Do NOT trigger on casual triage questions like
   "safe to delete?", "good to delete?", or "worth finalizing?" (answer those
-  directly in 2–4 lines unless the user asks for a full /finalize audit), and do
-  NOT trigger on mid-task requests to finalize a single code change or document.
-  Executes a strict 3-stage anti-false-confidence workflow: (1) read-only
-  full-transcript & storage recheck with a mandatory pause, (2) lossless,
-  empirically re-verifiable Markdown distillation, and (3) fresh-context dual
-  independent audit via run_workflow.
+  directly in 2–4 lines unless the user asks for a full /finalize audit), do NOT
+  trigger on mid-task requests to finalize a single code change or document, and
+  do NOT trigger when the user asks to review, edit, test, or audit the /finalize
+  skill or plugin itself.
 ---
 
 # Session Finalizer (`/finalize`)
@@ -31,7 +29,7 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
 3. **Keep chat replies short and glanceable.** Put deep lossless detail inside the Markdown file—not in giant chat messages.
 4. **Quota & Turn-Batching Discipline (critical on long conversations):**
    - Every extra turn on a long conversation re-sends the entire chat context. Batch independent `read_file` / `run_command` calls in parallel so Stage 1 takes **at most 2 tool rounds**.
-   - Stage 3's `audit_workflow.py` defaults to **`auditor_model: "pro"`** (first-party frontier Gemini reasoning tier). This protects the user from burning scarce third-party Claude/GPT 5-hour or weekly quota across 2–6 auditor runs when finalizing a partner-model chat, gives cross-family scrutiny on partner-model sessions, and upgrades lightweight `flash` sessions to frontier auditing. Pass `auditor_model: "inherit"` **only** if the user explicitly asks to audit with the session's exact model.
+   - Stage 3's `audit_workflow.py` defaults to **`auditor_model: "pro"`** (Antigravity's frontier reasoning tier—upgrading lightweight `flash` sessions and decoupling auditor tier from the active chat model; switch the chat selector to Gemini before invoking `/finalize` if you want to conserve partner-model quota on long histories, and verify the resolved model in auditor transcripts if needed). Pass `auditor_model: "inherit"` **only** if the user explicitly asks to audit with the session's exact model. Stage 3 also enforces a default `max_tokens: 3000000` budget cap per round (counting cached prefix reads; override via `Args.max_tokens` if needed).
    - When `run_workflow` backgrounds in Stage 3, **end your turn immediately and wait for the reactive system wakeup**—never burn turns polling with `schedule` or `manage_task`.
 5. **Exact Save Locations (unless the user specifies another path):**
    - **No active workspace:** Save directly onto Desktop (`%USERPROFILE%\Desktop\YYYY-MM-DD_<topic-slug>.md` on Windows, `~/Desktop/YYYY-MM-DD_<topic-slug>.md` on macOS/Linux). Do **NOT** create a subfolder on Desktop.
@@ -55,13 +53,13 @@ Resolve `<skill-dir>` to the directory containing this `SKILL.md` (default globa
      ```powershell
      pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/extract_session.ps1" -BrainDir "<Artifact Directory Path>" -WorkspacePath "<primary-workspace-or-semicolon-separated-workspaces-or-empty>"
      ```
-   - *(macOS/Linux fallback: `v0.5.0` targets Windows / PowerShell 7; if `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated` and `.tempmediaStorage`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
+   - *(macOS/Linux fallback: `v0.5.1` targets Windows / PowerShell 7; if `pwsh` is unavailable on macOS/Linux, read `transcript.jsonl`, inspect `<BrainDir>` excluding `.system_generated` and `.tempmediaStorage`, and write `<BrainDir>/scratch/_finalize_extract.md` with the same sections.)*
 3. Read `<BrainDir>/scratch/_finalize_stage1_index.md` (the compact Stage 1 index—usually fits in one `read_file` call even on very long chats; consult `<BrainDir>/scratch/_finalize_extract.md` or spot-check specific lines of `transcript_full.jsonl` in parallel only if early compacted replies or substantive `[TRUNCATED]` outputs matter).
 4. Cross-check the entire session for:
    - Unfinished user requests, contradictions, or rough edges
    - Claims or edits **not** empirically verified after the final change (including non-zero command exits in Section 9)
    - Files stranded **only** inside `<BrainDir>`, linked child-agent storage, or `tempmediaStorage` that would be lost or orphaned if the chat is deleted (note any obvious throwaway probe scripts so the user can confirm they are disposable)
-   - Uncommitted/untracked workspace changes (if in a git repo), exposed secrets, or any outside-workspace / non-upload media `read_file` paths flagged in Section 2's Read Scope Audit
+   - Uncommitted/untracked workspace changes (if in a git repo), exposed secrets, any `## 0. Format-Drift / Parser Canaries` warnings, or any outside-workspace / non-upload media `read_file` paths flagged in Section 2's Read Scope Audit
 5. **PAUSE and present a concise, glanceable Stage 1 Report** (~12–20 lines max):
    - **Session Scope:** 1–2 lines summarizing the main threads covered.
    - **Rough Edges / Unverified Items:** Bullet list (or `None found`). Include a 1-line note if Section 2's Read Scope Audit flagged any outside-workspace or non-upload media `read_file` paths.
@@ -110,9 +108,9 @@ Immediately after writing the Markdown file:
      }
      ```
    - **Disposable approval boundary:** Treat hesitant or hedged replies (e.g., `"unsure"`, `"yes(?)"`, `"maybe"`) as **NOT approved**. Explicit delegation (e.g., `"you decide"`) covers only already-transcribed UI screenshots and throwaway `scratch/` files—never unique non-image payloads (`.txt`, `.pdf`, scripts, exports) lacking a verified durable copy on disk.
-2. Inspect the JSON output (`verdict_ceiling`, `verdict_display`, `handoff_caveats`, `audit_incomplete`, `markdown_sha256`, `host_blockers`—which includes extract freshness, expanded secret scanning, and broad-disposable checks—`host_protected_assets`, `verified_durable_copies`, plus both auditors' findings including `unapproved_disposables`, `unlisted_stranded_assets`, and `assets_requiring_download`).
+2. Inspect the JSON output (`verdict_ceiling`, `verdict_display`, `handoff_caveats`, `audit_incomplete`, `body_fingerprint`, `host_blockers`—which includes extract freshness, format-drift canaries, fail-closed storage/inventory errors, empty-blocker auditor checks, expanded secret scanning, and broad-disposable checks—`host_protected_assets`, `verified_durable_copies`, plus both auditors' findings including `unapproved_disposables`, `unlisted_stranded_assets`, and `assets_requiring_download`).
 3. **Bounded Auto-Tighten Loop (maximum 2 repair rounds, ONLY on the Markdown file):**
-   - If `host_blockers` reports a stale `_finalize_extract.md`, re-run `extract_session.ps1` first before re-running Stage 3. If `unapproved_disposables` flags entries the user didn't actually approve, remove them from `user_disposable_files` and list any resulting stranded items in the Markdown.
+   - If `host_blockers` reports a stale `_finalize_extract.md`, re-run `extract_session.ps1` first before re-running Stage 3. If `host_blockers` reports an auditor returning `safe_to_delete=false` with zero listed findings, re-run Stage 3 without editing the Markdown (counts against the 2-repair-round cap). If `unapproved_disposables` flags entries the user didn't actually approve, remove them from `user_disposable_files` and list any resulting stranded items in the Markdown.
    - If the auditors or `host_blockers` flag **Markdown-fixable gaps** (omitted context, unclear cold-reader phrasing, missing re-verification steps, misclassified verified vs. unverified claims, unredacted secrets, or `unlisted_stranded_assets` missing from `"Still inside this conversation"`):
      - Edit **ONLY the distilled Markdown file** to fix every reported issue (NEVER touch project code/work files silently).
      - Re-run `audit_workflow.py` with `round_num: 2` (and `round_num: 3` at most if a second repair was needed), **always passing both `["transcript", "cold_reader"]`**.
@@ -121,9 +119,9 @@ Immediately after writing the Markdown file:
    ```markdown
    <!-- finalize-audit-stamp -->
    ---
-   *Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Content SHA-256: `<markdown_sha256>`*
+   *Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Body fingerprint (16-hex LF): `<body_fingerprint>`*
    ```
-   *(Because `audit_workflow.py` strips only a trailing `<!-- finalize-audit-stamp -->` footer at the very end of the file via `STAMP_FOOTER_RE`, inline mentions inside the body are never truncated and `<markdown_sha256>` remains an exact verifiable hash of the body above the stamp.)*
+   *(Because `audit_workflow.py` strips only a trailing `<!-- finalize-audit-stamp -->` footer at the very end of the file via `STAMP_FOOTER_RE`, inline mentions inside the body are never truncated and `<body_fingerprint>` is a compact 16-hex LF-normalized SHA-256 fingerprint of the body above the stamp, ignoring CRLF/LF and trailing whitespace differences.)*
 
 ---
 

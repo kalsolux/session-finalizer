@@ -2,7 +2,7 @@
 
 An Antigravity plugin that turns substantial conversations—coding, research, architecture, writing, or sprawling multi-topic threads—into a **lossless, empirically re-verifiable Markdown source of truth**, audited by two fresh-context read-only reviewers against host-verified disk, git, and storage facts before you click Delete.
 
-> **Platform Scope (`v0.5.0`):** Targets **Windows + PowerShell 7 (`pwsh`)** with a zero-dependency Stage 1 extractor (`extract_session.ps1`). Stage 3 (`audit_workflow.py`) runs inside Antigravity's Python `run_workflow` runtime; macOS/Linux users can still use the manual transcript fallback in [`SKILL.md`](skills/finalize/SKILL.md). `v1.0.0` is reserved for a cross-platform `run_workflow` extractor and multi-environment validation — see [`CHANGELOG.md`](CHANGELOG.md) for release history.
+> **Platform Scope (`v0.5.1`):** Targets **Windows + PowerShell 7 (`pwsh`)** with a zero-dependency Stage 1 extractor (`extract_session.ps1`). Stage 3 (`audit_workflow.py`) runs inside Antigravity's Python `run_workflow` runtime; macOS/Linux users can still use the manual transcript fallback in [`SKILL.md`](skills/finalize/SKILL.md). `v1.0.0` is reserved for a cross-platform `run_workflow` extractor and multi-environment validation — see [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ---
 
@@ -16,7 +16,7 @@ Asking an agent inside a long chat to *"write a handoff summary—is it safe to 
 | **Self-grading bias** | Same chat grades its own summary | Two blind, fresh-context read-only `research` auditors (**Transcript Fidelity** + **Cold-Reader & Reality**) start from `NOT SAFE TO DELETE` |
 | **Phantom files & stranded uploads** | Trusts prose claims about what is on disk | Python host checks real path existence, `git status` / `diff --stat`, SHA-256 durable-copy matching, linked subagent/grandchild storage, and 12-family secret scanning |
 | **Optimistic "safe to delete" verdicts** | Prompt-level honor system | Code-computed `verdict_ceiling` + deterministic asset protection floor; main agent is forbidden from upgrading past host/auditor ceilings |
-| **Silent partner-model quota burn** | Re-sends long chat history on Claude/GPT | Reads `transcript.jsonl` from disk (switch to Gemini first) and defaults Stage 3 auditors to first-party `pro` with a soft visual spot-check budget |
+| **Silent partner-model quota burn** | Re-sends long chat history on Claude/GPT | Reads `transcript.jsonl` from disk (switch to Gemini first) and defaults Stage 3 auditors to the `pro` tier with a configurable `max_tokens` cap and soft visual spot-check budget |
 
 ---
 
@@ -35,13 +35,13 @@ flowchart TD
     A1 --> V["Code-Computed Verdict Ceiling + Protected Asset Floor"]
     A2 --> V
     V -- "Markdown-fixable gap (max 2 rounds)" --> T["Tighten Markdown ONLY (never edit user code)"] --> H
-    V -- "Final round" --> STAMP["Append SHA-256 Audit Stamp + Honest Verdict & Deliverables Checklist"]
+    V -- "Final round" --> STAMP["Append Audit Stamp (16-hex Body Fingerprint) + Honest Verdict & Deliverables Checklist"]
     STAMP --> DEL(["User clicks Delete when ready (100% hands-off)"])
 ```
 
-1. **Stage 1 — Full-Session Recheck (Read-Only + Mandatory Pause):** Runs [`extract_session.ps1`](skills/finalize/scripts/extract_session.ps1) to build a compact Stage 1 index (`_finalize_stage1_index.md`) alongside the lossless full extract (`_finalize_extract.md`), checks workspace/git state, inventories ephemeral conversation & linked subagent storage (excluding internal `.tempmediaStorage` read-caches and independent peer chats), runs a deterministic **Read Scope Audit** for any outside-workspace or non-upload media `read_file` calls, and **always pauses** for your review before writing anything.
+1. **Stage 1 — Full-Session Recheck (Read-Only + Mandatory Pause):** Runs [`extract_session.ps1`](skills/finalize/scripts/extract_session.ps1) to build a compact Stage 1 index (`_finalize_stage1_index.md`) alongside the lossless full extract (`_finalize_extract.md`), runs format-drift parser canaries, checks workspace/git state, inventories ephemeral conversation & linked subagent/grandchild storage (excluding internal `.tempmediaStorage` read-caches and independent peer chats), runs a deterministic **Read Scope Audit** for any outside-workspace or non-upload media `read_file` calls, and **always pauses** for your review before writing anything.
 2. **Stage 2 — Lossless, Re-Verifiable Distillation:** Re-runs the extractor so the snapshot includes your Stage 1 checkpoint reply, checks for filename collisions via `read_file`, and writes an inverted-pyramid Markdown source of truth using [`output-template.md`](skills/finalize/references/output-template.md): a 10-second human glance at the top (moving >10 undownloaded files into a bottom appendix) and full reasoning, pivots, rejected alternatives, empirically re-verifiable facts, redacted secrets, quarantined assumptions, and open loops below.
-3. **Stage 3 — Fresh-Context Dual Independent Audit:** Runs [`audit_workflow.py`](skills/finalize/scripts/audit_workflow.py) via `run_workflow` with two structurally read-only `research` auditors (`pro` tier by default) backed by host-computed disk, git, storage, extract-freshness, and 12-family secret checks. Auto-tightens *only* the Markdown file (up to 2 rounds) if omissions are found, enforces code-computed verdict ceilings (`SAFE_TO_DELETE`, `SAFE_AFTER_SAVING_ASSETS`, `NOT_SAFE_TO_DELETE`), appends a verifiable SHA-256 audit stamp footer, and leaves chat deletion 100% in your hands.
+3. **Stage 3 — Fresh-Context Dual Independent Audit:** Runs [`audit_workflow.py`](skills/finalize/scripts/audit_workflow.py) via `run_workflow` with two structurally read-only `research` auditors (`pro` tier by default, bounded by a configurable `max_tokens` cap) backed by fail-closed host-computed disk, git, storage, extract-freshness, format-drift canary, and 12-family secret checks. Auto-tightens *only* the Markdown file (up to 2 rounds) if omissions are found, enforces code-computed verdict ceilings (`SAFE_TO_DELETE`, `SAFE_AFTER_SAVING_ASSETS`, `NOT_SAFE_TO_DELETE`), appends a 16-hex LF-normalized body fingerprint audit stamp footer, and leaves chat deletion 100% in your hands.
 
 ---
 
@@ -111,7 +111,7 @@ Recorded inside handoff: 2 open loops · 1 unverified claim · 1 uncommitted git
 ### Audit Receipts
 - **Transcript Fidelity Auditor (`pro`):** Verified all user decisions, script pivots, and explicit Stage 1 disposal approval for `.user_uploaded/` UI screenshots.
 - **Cold-Reader & Reality Auditor (`pro`):** Verified durable paths on disk, git state, and re-verification commands cleanly cold.
-- **Stage 3 Auto-Tightening:** Round 1 caught one overstated `"100% verified"` claim against raw script output and one missing output file; tightened Markdown and passed cleanly on Round 2 (`Content SHA-256: a1b2c3d4e5f60718`).
+- **Stage 3 Auto-Tightening:** Round 1 caught one overstated `"100% verified"` claim against raw script output and one missing output file; tightened Markdown and passed cleanly on Round 2 (`Body fingerprint (16-hex LF): a1b2c3d4e5f60718`).
 
 Conversation left untouched—click **Delete** whenever you're ready.
 ```
@@ -125,7 +125,7 @@ Conversation left untouched—click **Delete** whenever you're ready.
 Long conversations re-send the full chat history on every turn. If you worked in a third-party partner model (such as Claude or GPT):
 
 1. **Switch the chat model selector to a first-party Gemini model *before* typing `/finalize`.** Because `/finalize` reads `transcript.jsonl` directly from disk, Gemini sees 100% of the conversation without spending extra partner-model quota.
-2. **Stage 3 automatically defaults to `auditor_model: "pro"`** (first-party frontier Gemini reasoning), enforces a soft visual spot-check budget (~10–12 key receipt screenshots at low resolution), and compacts large screenshot inventories in host reports—keeping audit cost predictable even on 200+ step, image-heavy chats.
+2. **Stage 3 automatically defaults to `auditor_model: "pro"`** (Antigravity's frontier reasoning tier—upgrading lightweight `flash` sessions and decoupling auditor tier from the chat's active selector; you can inspect each auditor's child `transcript.jsonl` `"model"` field to confirm what tier resolved), enforces a configurable `max_tokens: 3_000_000` budget cap per round (covering cached prefix reads), enforces a soft visual spot-check budget (~10–12 key receipt screenshots at low resolution), and compacts large screenshot inventories in host reports—keeping audit cost predictable even on 200+ step, image-heavy chats.
 
 ---
 
@@ -133,7 +133,8 @@ Long conversations re-send the full chat history on every turn. If you worked in
 
 - **100% hands-off on deletion:** Never calls `DeleteConversation` or `UpdateConversation`.
 - **Mandatory Stage 1 pause:** Never edits work files or writes the final handoff without explicit user go-ahead.
-- **Read-only auditors & fail-closed ceilings:** Both Stage 3 auditors run on the `research` role (no write/edit tools); errors, timeouts, or single-auditor runs always fail closed to `NOT_SAFE_TO_DELETE`.
+- **Read-only auditors & fail-closed ceilings:** Both Stage 3 auditors run on the `research` role (no write/edit tools); errors, timeouts, budget breaches, empty-blocker `safe_to_delete=false` verdicts, or single-auditor runs always fail closed to `NOT_SAFE_TO_DELETE`.
+- **Fail-closed storage inventory & format-drift canaries:** Storage read/stat errors, unreadable transcripts, >60-child scan caps, and structural transcript format drift (e.g., shell commands completing with zero recognized exit codes) surface as hard blockers instead of silently shrinking the inventory.
 - **Clear disposal boundaries:** Hesitant replies (`"unsure"`, `"yes(?)"`) never count as disposal approval; delegated approval (`"you decide"`) covers only already-transcribed UI screenshots and throwaway `scratch/` files—never unique non-image payloads without verified durable copies.
 - **Zero-secret guarantee:** Host-side deterministic scanner blocks 12 high-confidence credential/token families before any `SAFE` verdict can pass.
 
@@ -141,14 +142,17 @@ Long conversations re-send the full chat history on every turn. If you worked in
 
 ## Regression Tests
 
-Both suites are self-contained and write only to temporary directories:
+Both suites are self-contained, include a redacted real-transcript format fixture (`tests/fixtures/`), and write only to temporary directories:
 
-- **Manifest, bundle & Stage 1 extractor (`pwsh`):**
+- **Manifest, bundle, format canaries & Stage 1 extractor (`pwsh`):**
   ```powershell
   pwsh -NoProfile -ExecutionPolicy Bypass -File tests/test_extract.ps1
   ```
-- **Stage 3 host logic, secret scanner, storage compaction & verdict ceilings:**
-  Run `tests/test_audit_workflow.py` via Antigravity's `run_workflow` (`ScriptPath` — verified primary runner; also compatible with standalone Python 3.10+ where installed).
+- **Stage 3 host logic, fail-closed checks, Stage 1/3 parity, secret scanner, storage compaction & verdict ceilings:**
+  ```powershell
+  python tests/test_audit_workflow.py
+  ```
+  *(Also runs directly via Antigravity's `run_workflow` with `ScriptPath` pointing to `tests/test_audit_workflow.py`.)*
 
 ---
 

@@ -51,6 +51,7 @@ expected_hash = hashlib.sha256((body_with_inline.rstrip() + "\n").encode("utf-8"
 for suffix in (
     "",
     "\n<!-- finalize-audit-stamp -->\n---\n*Finalization Audit: `SAFE_TO_DELETE` | Audited: 2026-12-25 | Rounds: `1` | Auditor tier: `pro` | Content SHA-256: `deadbeef`*\n",
+    "\n<!-- finalize-audit-stamp -->\n---\n*Finalization Audit: `SAFE_TO_DELETE` | Audited: 2026-12-27 | Rounds: `1` | Auditor tier: `pro` | Body fingerprint (16-hex LF): `deadbeef`*\n",
     "\n\n<!-- finalize-audit-stamp -->\n*Finalization Audit: `NOT_SAFE_TO_DELETE` | Audited: 2026-12-25*\n",
 ):
     stripped = stamp_re.sub("", body_with_inline + suffix).rstrip() + "\n"
@@ -95,6 +96,7 @@ with tempfile.TemporaryDirectory() as td:
     auditor = brain_root / "22222222-2222-2222-2222-222222222222"
     peer = brain_root / "33333333-3333-3333-3333-333333333333"
     mention_peer = brain_root / "66666666-6666-6666-6666-666666666666"
+    root_conv_peer = brain_root / "77777777-7777-7777-7777-777777777777"
     real_child = brain_root / "44444444-4444-4444-4444-444444444444"
     grandchild = brain_root / "55555555-5555-5555-5555-555555555555"
     desktop_dir = root / "desktop"
@@ -111,6 +113,8 @@ with tempfile.TemporaryDirectory() as td:
         peer / ".user_uploaded",
         mention_peer / ".system_generated" / "logs",
         mention_peer / ".user_uploaded",
+        root_conv_peer / ".system_generated" / "logs",
+        root_conv_peer / ".user_uploaded",
         real_child / ".system_generated" / "logs",
         real_child / ".tempmediaStorage",
         grandchild / ".system_generated" / "logs",
@@ -147,6 +151,12 @@ with tempfile.TemporaryDirectory() as td:
     )
     (mention_peer / ".user_uploaded" / "mention_peer.png").write_bytes(b"peer2")
 
+    (root_conv_peer / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps({"content": "Root-referenced peer chat"}),
+        encoding="utf-8",
+    )
+    (root_conv_peer / ".user_uploaded" / "root_peer.png").write_bytes(b"peer3")
+
     (real_child / ".system_generated" / "logs" / "transcript.jsonl").write_text(
         json.dumps({"content": f'Generate diagram; spawned conversationId: "{grandchild.name}"'}),
         encoding="utf-8",
@@ -168,6 +178,7 @@ with tempfile.TemporaryDirectory() as td:
     tfile.write_text("\n".join([
         f"@[Side question (conversation {peer.name}): Side Topic]",
         f'@[conversation:"Other Chat"] is a [Conversation]:\nConversation ID: {mention_peer.name}, Title: Other Chat',
+        f'{{"rootConversationId": "{root_conv_peer.name}"}}',
         f"[agent:research] Cold-Reader & Reality Auditor (R1): done ({auditor.name})",
         f'conversationId: "{real_child.name}"',
         r"tempmediaStorage\n .tempmediaStorage/ignored.png tempmediaStorage/uploaded_copy.png tempmediaStorage/unique_media.png tempmediaStorage/My Shot (1).png",
@@ -197,6 +208,7 @@ with tempfile.TemporaryDirectory() as td:
     assert any(auditor.name in n and "internal /finalize" in n for n in notes)
     assert any(peer.name in n and "independent peer" in n for n in notes)
     assert any(mention_peer.name in n and "independent peer" in n for n in notes)
+    assert any(root_conv_peer.name in n and "independent peer" in n for n in notes)
 
     # Durable path prioritization + workspace root/spaced paths + OS junk/.gitignore & CLI skip
     (ws / "README.md").write_text("# readme", encoding="utf-8")
@@ -247,11 +259,12 @@ with tempfile.TemporaryDirectory() as td:
         json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}),
         json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "ok"}),
     ]
-    # Allowed Stage 2/3 tail: writing durable_abs + run_workflow
+    # Allowed Stage 2/3 tail: writing durable_abs (including compact JSON-string Path) + sole extract_session.ps1 + Stage 3 run_workflow
     t_fresh.write_text("\n".join(base_lines + [
         json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
-            {"name": "write_file", "args": {"Path": str(durable_abs)}},
-            {"name": "run_workflow", "args": {"Description": "Stage 3"}},
+            {"name": "write_file", "args": {"Path": json.dumps(str(durable_abs))}},
+            {"name": "run_command", "args": {"CommandLine": json.dumps(r'pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\My Plugins\extract_session.ps1" -BrainDir "C:\b" -WorkspacePath "C:\ws1;C:\ws2"')}},
+            {"name": "run_workflow", "args": {"ScriptPath": json.dumps(r"C:\plugins\audit_workflow.py"), "Description": json.dumps("Stage 3")}},
         ]}),
     ]), encoding="utf-8")
     assert ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent) == []
@@ -262,20 +275,54 @@ with tempfile.TemporaryDirectory() as td:
     ]), encoding="utf-8")
     assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
 
-    # Stale tail: non-handoff workspace file edit
+    # Stale tail: non-handoff workspace file edit (compact JSON-encoded Path)
     t_fresh.write_text("\n".join(base_lines + [
         json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
-            {"name": "edit_file", "args": {"Path": str(ws / "README.md")}},
+            {"name": "edit_file", "args": {"Path": json.dumps(str(ws / "README.md"))}},
         ]}),
     ]), encoding="utf-8")
     assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
 
-    # Stale tail: non-extract shell command
-    t_fresh.write_text("\n".join(base_lines + [
-        json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
-            {"name": "run_command", "args": {"CommandLine": "pytest"}},
-        ]}),
-    ]), encoding="utf-8")
+    # Stale tail: non-extract shell command & chained extract_session.ps1 spoof (L3)
+    for bad_cmd in (
+        "pytest",
+        "git commit -am x; echo extract_session.ps1",
+        'pwsh -File extract_session.ps1 && whoami',
+        'pwsh -Command "echo hi; # -File extract_session.ps1"',
+        'pwsh -File extract_session.ps1 -WorkspacePath "$(whoami)"',
+        "echo extract_session.ps1",
+    ):
+        assert not ns["is_sole_extract_command"](bad_cmd), f"Bad command slipped past is_sole_extract_command: {bad_cmd}"
+        t_fresh.write_text("\n".join(base_lines + [
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": json.dumps(bad_cmd)}},
+            ]}),
+        ]), encoding="utf-8")
+        assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1, f"Freshness missed bad_cmd={bad_cmd}"
+
+    # Allowed sole extract_session.ps1 command variants (multi-workspace semicolon inside quotes, spaced paths, & operator)
+    for good_cmd in (
+        r'pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\Users\dev\extract_session.ps1" -BrainDir "C:\b" -WorkspacePath "C:\ws1;C:\ws2"',
+        r'& "C:\Program Files\PowerShell\7\pwsh.exe" -File extract_session.ps1 -BrainDir "C:\b"',
+        r'pwsh -File extract_session.ps1 -BrainDir C:\b',
+    ):
+        assert ns["is_sole_extract_command"](good_cmd), f"Valid extract command rejected: {good_cmd}"
+        assert ns["is_sole_extract_command"](json.dumps(good_cmd)), f"Compact JSON-wrapped valid command rejected: {good_cmd}"
+
+    # Stale tail: ask_question, send_message, non-audit run_workflow (M1)
+    for stale_tc in (
+        {"name": "ask_question", "args": {"questions": "[]"}},
+        {"name": "send_message", "args": {"Recipient": "abc", "Message": "hi"}},
+        {"name": "run_workflow", "args": {"ScriptPath": json.dumps(r"C:\other\worker.py"), "Description": json.dumps("Deploy")}},
+        {"name": "run_workflow", "args": {"Script": json.dumps("print(1)"), "Description": json.dumps("Ad-hoc")}},
+    ):
+        t_fresh.write_text("\n".join(base_lines + [
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [stale_tc]}),
+        ]), encoding="utf-8")
+        assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1, f"Freshness missed {stale_tc['name']}"
+
+    # Fail-closed freshness: malformed JSON line after snapshot
+    t_fresh.write_text("\n".join(base_lines + ["{not valid json"]), encoding="utf-8")
     assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
 
 # 5. Prompt invariants: Cold-Reader .user_uploaded/ isolation, Transcript <USER_DISPOSABLE_FILES>, soft image budget, hesitant/delegated rules, no "(Round " bias
@@ -349,7 +396,13 @@ assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader"
 c_unlisted = dict(clean_c, safe_to_delete=False, unlisted_stranded_assets=["diagram.png"], assets_requiring_download=["diagram.png"])
 assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_unlisted}, [])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
 c_anom = dict(clean_c, safe_to_delete=False)
-assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_anom}, [])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
+res_c_anom = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_anom}, [])
+assert res_c_anom["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and res_c_anom["blocking_count"] >= 1
+assert any("without listing any blocking findings" in b for b in res_c_anom["host_blockers"]), f"M3 empty-reason guard missed cold_reader: {res_c_anom}"
+t_anom = dict(clean_t, safe_to_delete=False)
+res_t_anom = ns["compute_verdict_summary"]({"transcript": t_anom, "cold_reader": dict(clean_c)}, [])
+assert res_t_anom["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and res_t_anom["blocking_count"] >= 1
+assert any("without listing any blocking findings" in b for b in res_t_anom["host_blockers"]), f"M3 empty-reason guard missed transcript: {res_t_anom}"
 single = ns["compute_verdict_summary"]({"transcript": dict(clean_t)}, [])
 assert single["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and single["audit_incomplete"] is True
 assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, ["Secret detected"])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
@@ -434,9 +487,167 @@ with tempfile.TemporaryDirectory() as td2:
     assert "dup_upload.png" in disp_rels, f"SHA-256 disposable dedup missed tempmediaStorage copy: {disp_rels}"
     assert any(p.endswith("probe.py") for p in disp_rels)
     assert dry_out2["protected_non_scratch_assets_count"] == 1  # only stranded_plan.md remains
+    # M2 + L4 + clean canary verification on dry_run output
+    assert len(dry_out2["body_fingerprint"]) == 16 and dry_out2["body_fingerprint"] == dry_out2["markdown_sha256"]
+    assert dry_out2["auditor_max_tokens"] == 3_000_000
+    assert dry_out2["canary_warnings"] == []
+    assert "max_tokens=auditor_max_tokens" in SRC and "_test_model" not in SRC
+
+    # Custom max_tokens override
+    buf3 = io.StringIO()
+    dry_ns3 = {"args": {**dry_ns2["args"], "max_tokens": 500_000}, "WORKSPACES": []}
+    with contextlib.redirect_stdout(buf3):
+        exec(dry_src, dry_ns3)
+    assert json.loads(buf3.getvalue())["auditor_max_tokens"] == 500_000
+
+# 8. Fail-closed inventory checks (dir_birth_time -> None, unreadable transcript, >60-child cap)
+with tempfile.TemporaryDirectory() as td3:
+    r3 = pathlib.Path(td3)
+    assert ns["dir_birth_time"](r3 / "does_not_exist") is None, "dir_birth_time must return None on stat error, not 0.0"
+    b3 = r3 / "brain" / "10101010-1010-1010-1010-101010101010"
+    (b3 / ".system_generated" / "logs").mkdir(parents=True)
+    scan_errs = []
+    ns["scan_linked_storage"](b3, b3 / ".system_generated" / "logs" / "missing.jsonl", errors=scan_errs)
+    assert len(scan_errs) == 1 and "Could not read transcript" in scan_errs[0]
+
+    # >60 children cap records a fail-closed error
+    cids_62 = [f"00000000-0000-4000-8000-{i:012x}" for i in range(1, 63)]
+    for cid in cids_62:
+        (r3 / "brain" / cid / ".system_generated" / "logs").mkdir(parents=True)
+        (r3 / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"content": "child worker"}), encoding="utf-8"
+        )
+    t_many = b3 / ".system_generated" / "logs" / "transcript.jsonl"
+    t_many.write_text("\n".join(f'conversationId: "{c}"' for c in cids_62), encoding="utf-8")
+    cap_errs = []
+    ns["scan_linked_storage"](b3, t_many, errors=cap_errs)
+    assert any("capped at 60" in e for e in cap_errs), f"60-child cap did not record fail-closed error: {cap_errs}"
+
+# 9. Format-drift canaries + redacted real-transcript fixture validation
+FIXTURES_DIR = PLUGIN_ROOT / "tests" / "fixtures"
+REAL_FIXTURE = FIXTURES_DIR / "redacted_real_transcript.jsonl"
+assert REAL_FIXTURE.is_file(), f"Missing redacted fixture: {REAL_FIXTURE}"
+with tempfile.TemporaryDirectory() as td4:
+    r4 = pathlib.Path(td4)
+    clean_ext = r4 / "_finalize_extract.md"
+    clean_ext.write_text("# Extract\n- **Transcript Snapshot:** 12 lines (last step_index: 11)\n", encoding="utf-8")
+    assert ns["check_transcript_canaries"](REAL_FIXTURE, clean_ext) == [], "Clean redacted real fixture tripped canaries"
+    # Freshness on real fixture: snapshot at 12 is fresh; snapshot at 6 flags compact-encoded write_file/ask_question
+    assert ns["check_extract_freshness"](clean_ext, REAL_FIXTURE, r4 / "handoff.md", r4) == []
+    stale_ext = r4 / "_finalize_extract_stale.md"
+    stale_ext.write_text("# Extract\n- **Transcript Snapshot:** 6 lines (last step_index: 5)\n", encoding="utf-8")
+    assert len(ns["check_extract_freshness"](stale_ext, REAL_FIXTURE, r4 / "handoff.md", r4)) == 1
+
+    # Canary: completed command with unrecognized exit format
+    t_drift_cmd = r4 / "drift_cmd.jsonl"
+    t_drift_cmd.write_text("\n".join([
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "run tests"}),
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]}),
+        json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Finished (rc=0)"}),
+    ]), encoding="utf-8")
+    c_cmd = ns["check_transcript_canaries"](t_drift_cmd, clean_ext)
+    assert any("0 command exit statuses matched" in b for b in c_cmd), f"Command exit drift missed: {c_cmd}"
+
+    # Canary: schema renamed (0 USER_INPUT/PLANNER_RESPONSE)
+    t_drift_schema = r4 / "drift_schema.jsonl"
+    t_drift_schema.write_text(json.dumps({"kind": "MSG_V2", "body": "hello"}) + "\n", encoding="utf-8")
+    c_schema = ns["check_transcript_canaries"](t_drift_schema, clean_ext)
+    assert any("0 recognized USER_INPUT/PLANNER_RESPONSE" in b for b in c_schema), f"Schema drift missed: {c_schema}"
+
+    # Canary: malformed JSON line
+    t_bad_json = r4 / "bad_json.jsonl"
+    t_bad_json.write_text(json.dumps({"type": "USER_INPUT", "content": "ok"}) + "\n{broken\n", encoding="utf-8")
+    c_bad = ns["check_transcript_canaries"](t_bad_json, clean_ext)
+    assert any("malformed JSON" in b for b in c_bad), f"Malformed JSON canary missed: {c_bad}"
+
+    # Canary: tool calls with 0 GENERIC steps
+    t_no_gen = r4 / "no_gen.jsonl"
+    t_no_gen.write_text("\n".join([
+        json.dumps({"type": "USER_INPUT", "content": "check"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "a"}}, {"name": "read_file", "args": {"Path": "b"}}]}),
+    ]), encoding="utf-8")
+    c_nogen = ns["check_transcript_canaries"](t_no_gen, clean_ext)
+    assert any("0 GENERIC result steps" in b for b in c_nogen), f"Missing GENERIC canary missed: {c_nogen}"
+
+    # Canary: Stage 1 Section 0 banner propagated to Stage 3 blockers
+    canary_ext = r4 / "_finalize_extract_canary.md"
+    canary_ext.write_text("# Extract\n## 0. Format-Drift / Parser Canaries\n- **WARNING:** bad\n", encoding="utf-8")
+    c_s1 = ns["check_transcript_canaries"](REAL_FIXTURE, canary_ext)
+    assert any("Stage 1 extractor reported" in b for b in c_s1), f"Stage 1 canary banner not propagated: {c_s1}"
+
+# 10. Stage 1 (extract_session.ps1) vs Stage 3 (audit_workflow.py) linked-storage parity check
+pwsh_bin = ns["shutil"].which("pwsh")
+parity_checked = False
+if pwsh_bin:
+    with tempfile.TemporaryDirectory() as td5:
+        r5 = pathlib.Path(td5)
+        br = r5 / "brain"
+        p5 = br / "aaaaaaaa-0000-4000-8000-000000000001"
+        c5 = br / "aaaaaaaa-0000-4000-8000-000000000002"
+        gc5 = br / "aaaaaaaa-0000-4000-8000-000000000003"
+        peer_sq = br / "aaaaaaaa-0000-4000-8000-000000000004"
+        peer_conv = br / "aaaaaaaa-0000-4000-8000-000000000005"
+        peer_root = br / "aaaaaaaa-0000-4000-8000-000000000006"
+        aud5 = br / "aaaaaaaa-0000-4000-8000-000000000007"
+        tm5 = br / "tempmediaStorage"
+        for d in (p5, c5, gc5, peer_sq, peer_conv, peer_root, aud5):
+            (d / ".system_generated" / "logs").mkdir(parents=True)
+        tm5.mkdir(parents=True)
+        (c5 / "child_out.txt").write_text("child", encoding="utf-8")
+        (c5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"content": f'spawned conversationId: "{gc5.name}"'}), encoding="utf-8"
+        )
+        (gc5 / "grandchild_out.txt").write_text("gc", encoding="utf-8")
+        (gc5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"content": "grandchild work"}), encoding="utf-8"
+        )
+        (peer_sq / ".system_generated" / "logs" / "transcript.jsonl").write_text(json.dumps({"content": "side"}), encoding="utf-8")
+        (peer_conv / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "other"}), encoding="utf-8"
+        )
+        (peer_root / ".system_generated" / "logs" / "transcript.jsonl").write_text(json.dumps({"content": "root peer"}), encoding="utf-8")
+        (aud5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"content": "You are an independent, skeptical **Transcript Fidelity & Omission Auditor**."}), encoding="utf-8"
+        )
+        (tm5 / "parity_pic.png").write_bytes(b"png")
+        t5 = p5 / ".system_generated" / "logs" / "transcript.jsonl"
+        t5.write_text("\n".join([
+            json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": (
+                    f"<USER_REQUEST>@[Side question (conversation {peer_sq.name}): Side] "
+                    f'@[conversation:"Other"] is a [Conversation]:\nConversation ID: {peer_conv.name} '
+                    f'{{"rootConversationId":"{peer_root.name}"}} '
+                    f'conversationId: "{c5.name}" '
+                    f"[agent:research] Transcript Fidelity Auditor (R1): done ({aud5.name}) "
+                    "tempmediaStorage/parity_pic.png</USER_REQUEST>"
+                ),
+            }),
+        ]), encoding="utf-8")
+
+        py_errs = []
+        py_linked, py_notes = ns["scan_linked_storage"](p5, t5, errors=py_errs)
+        assert py_errs == [], f"Unexpected Stage 3 errors: {py_errs}"
+        ps_proc = ns["subprocess"].run(
+            [pwsh_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PLUGIN_ROOT / "skills" / "finalize" / "scripts" / "extract_session.ps1"), "-BrainDir", str(p5)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert ps_proc.returncode == 0, f"extract_session.ps1 failed in parity test: {ps_proc.stderr}"
+        ps_sum = json.loads(ps_proc.stdout)
+        py_child_locs = {x["location"] for x in py_linked if x["location"].startswith(("linked_child_", "linked_grandchild_"))}
+        py_gc_locs = {x["location"] for x in py_linked if x["location"].startswith("linked_grandchild_")}
+        py_peer_notes = [n for n in py_notes if "independent peer conversation" in n]
+        py_tm = [x for x in py_linked if x["location"] == "temp_media_storage"]
+        assert ps_sum["linkedChildConversations"] == len(py_child_locs) == 2, f"Child parity mismatch: ps={ps_sum} py={py_child_locs}"
+        assert ps_sum["linkedGrandchildConversations"] == len(py_gc_locs) == 1, f"Grandchild parity mismatch: ps={ps_sum} py={py_gc_locs}"
+        assert ps_sum["linkedPeerSideQuestions"] == len(py_peer_notes) == 3, f"Peer parity mismatch: ps={ps_sum} py={py_peer_notes}"
+        assert ps_sum["tempMediaReferences"] == len(py_tm) == 1, f"Temp media parity mismatch: ps={ps_sum} py={py_tm}"
+        assert ps_sum["formatCanaryCount"] == 0, f"Unexpected canaries in parity fixture: {ps_sum}"
+        parity_checked = True
 
 print(json.dumps({
     "all_audit_workflow_regression_tests_passed": True,
     "plugin_root": str(PLUGIN_ROOT),
-    "checks_passed": 16,
+    "checks_passed": 26,
+    "stage1_stage3_parity_checked": parity_checked,
 }, indent=2))

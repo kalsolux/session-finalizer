@@ -76,5 +76,5 @@ workspace: "<workspace path or none>"
 
 <!-- finalize-audit-stamp -->
 ---
-*Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Content SHA-256: `<markdown_sha256>`*
+*Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Body fingerprint (16-hex LF): `<body_fingerprint>`*
 ```

@@ -28,11 +28,12 @@ user_disposable_files = args.get("user_disposable_files") or []
 requested_auditors = args.get("auditors") or ["transcript", "cold_reader"]
 round_num = int(args.get("round_num") or 1)
 dry_run = bool(args.get("dry_run") or False)
-# Default to "pro" (first-party frontier Gemini reasoning tier) so running /finalize
-# after a Claude or GPT conversation never drains scarce third-party partner quota
-# across 2-6 auditor runs (and upgrades flash sessions to frontier auditing).
+# Default to "pro" (Antigravity's frontier reasoning tier) so auditing never inherits
+# a lightweight flash tier and stays decoupled from the chat's active model selector.
 # Pass auditor_model="inherit" only if the user explicitly requests inheriting the session model.
-auditor_model = args.get("auditor_model") or args.get("_test_model") or "pro"
+auditor_model = args.get("auditor_model") or "pro"
+_raw_max_tokens = args.get("max_tokens")
+auditor_max_tokens = int(_raw_max_tokens) if _raw_max_tokens not in (None, "", 0) else 3_000_000
 
 STAMP_MARKER = "<!-- finalize-audit-stamp -->"
 STAMP_FOOTER_RE = re.compile(
@@ -106,12 +107,66 @@ def is_inside_dir(candidate: pathlib.Path, base: pathlib.Path) -> bool:
         return False
 
 
-def dir_birth_time(p: pathlib.Path) -> float:
+def dir_birth_time(p: pathlib.Path):
+    """Return directory creation/birth timestamp, or None on stat failure (never 0.0)."""
     try:
         st = p.stat()
         return float(getattr(st, "st_birthtime", st.st_ctime))
     except Exception:
-        return 0.0
+        return None
+
+
+def unwrap_transcript_arg(val) -> str:
+    """Unwrap compact transcript.jsonl double-encoded JSON string tool args safely."""
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, str):
+                return parsed
+        except Exception:
+            pass
+        return s[1:-1]
+    return s
+
+
+def _strip_quoted_segments(cmd: str) -> str:
+    """Replace single/double-quoted spans with placeholders so unquoted shell operators can be inspected safely."""
+    return re.sub(r'"(?:\\.|[^"\\])*"|\'[^\']*\'', ' "" ', cmd)
+
+
+def is_sole_extract_command(raw_cmd: str) -> bool:
+    """Return True only if raw_cmd is a single unchained PowerShell invocation of extract_session.ps1."""
+    cmd = unwrap_transcript_arg(raw_cmd).strip()
+    if not cmd or "\n" in cmd or "\r" in cmd:
+        return False
+    # Block PowerShell double-quoted subexpression execution anywhere in the command
+    if "$(" in cmd:
+        return False
+    unquoted = _strip_quoted_segments(cmd)
+    if re.search(r"(?:;|&&|\|\||\||`|[<>])", unquoted):
+        return False
+    if re.search(r"(?i)(?:^|\s)-(?:c|cmd|command|e|ec|enc|encodedcommand)(?:\s|$)", unquoted):
+        return False
+    has_extract_target = bool(
+        re.search(
+            r'(?i)(?:^|\s)-File\s+(?:"[^"]*extract_session\.ps1"|\'[^\']*extract_session\.ps1\'|[^\s"\']*extract_session\.ps1)(?:\s|$)',
+            cmd,
+        )
+        or re.match(
+            r'(?i)^(?:&\s*)?(?:"[^"]*extract_session\.ps1"|\'[^\']*extract_session\.ps1\'|[^\s"\']*extract_session\.ps1)(?:\s|$)',
+            cmd,
+        )
+    )
+    starts_with_ps_or_script = bool(
+        re.match(
+            r'(?i)^(?:&\s*)?(?:"(?:[^"]*[/\\])?(?:pwsh(?:\.exe)?|powershell(?:\.exe)?|extract_session\.ps1)"|\'(?:[^\']*[/\\])?(?:pwsh(?:\.exe)?|powershell(?:\.exe)?|extract_session\.ps1)\'|(?:[^\s"\']*[/\\])?(?:pwsh(?:\.exe)?|powershell(?:\.exe)?|extract_session\.ps1))(?:\s|$)',
+            cmd,
+        )
+    )
+    return has_extract_target and starts_with_ps_or_script
 
 
 def file_sha256(p: pathlib.Path, max_bytes: int = 50 * 1024 * 1024):
@@ -156,13 +211,24 @@ def scan_potential_secrets(md_text: str):
     return findings
 
 
-def scan_dir_assets(root: pathlib.Path, location: str):
-    """List all non-system, non-cache, non-_finalize_* files inside a conversation storage dir."""
+def scan_dir_assets(root: pathlib.Path, location: str, errors: list = None):
+    """List all non-system, non-cache, non-_finalize_* files inside a conversation storage dir.
+    If `errors` list is provided, records unreadable subdirectories or stat errors instead of hiding them."""
     assets = []
     if not root.is_dir():
         return assets
-    root_res = root.resolve()
-    for dirpath, dirnames, filenames in os.walk(root_res):
+    try:
+        root_res = root.resolve()
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"Storage inventory error resolving {root}: {exc!r}")
+        root_res = root
+
+    def _on_walk_err(exc):
+        if errors is not None:
+            errors.append(f"Storage inventory error scanning {location} ({getattr(exc, 'filename', root_res)}): {exc!r}")
+
+    for dirpath, dirnames, filenames in os.walk(root_res, onerror=_on_walk_err):
         rel_dir = pathlib.Path(dirpath).relative_to(root_res)
         if rel_dir == pathlib.Path("."):
             dirnames[:] = [d for d in dirnames if d not in (".system_generated", ".tempmediaStorage")]
@@ -173,8 +239,10 @@ def scan_dir_assets(root: pathlib.Path, location: str):
             rel_f = full_f.relative_to(root_res)
             try:
                 size = full_f.stat().st_size
-            except Exception:
+            except Exception as exc:
                 size = -1
+                if errors is not None:
+                    errors.append(f"Storage inventory stat error on {full_f}: {exc!r}")
             if location == "this_conversation_storage" and rel_f.parts:
                 if rel_f.parts[0] == ".user_uploaded":
                     item_loc = "user_uploaded_attachment"
@@ -240,11 +308,12 @@ def is_independent_user_conversation(child_dir: pathlib.Path) -> bool:
         return False
 
 
-def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
+def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path, errors: list = None):
     """Find storage of genuine child (and grandchild) conversations (subagents/workflow agents)
     and user-uploaded temp media referenced in the transcript, while excluding internal /finalize
     Stage 3 auditors and independent peer conversations (@[Side question], @[conversation:...],
-    or any unlaunched user-initiated chat)."""
+    rootConversationId, or any unlaunched user-initiated chat).
+    If `errors` list is provided, records unreadable storage/transcript/cap failures fail-closed."""
     found = []
     priority_notes = []
     skip_notes = []
@@ -253,10 +322,18 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
     try:
         raw = transcript_file.read_text(encoding="utf-8", errors="replace")
     except Exception as exc:
-        return found, [f"Could not read transcript for linked-storage scan: {exc!r}"]
+        msg = f"Could not read transcript for linked-storage scan ({transcript_file}): {exc!r}"
+        if errors is not None:
+            errors.append(msg)
+        return found, [msg]
 
     raw_lower = raw.lower()
     parent_ctime = dir_birth_time(own_brain)
+    if parent_ctime is None:
+        msg = f"Could not read creation time of conversation directory ({own_brain}); skipping age-based exclusion to fail closed."
+        priority_notes.append(msg)
+        if errors is not None:
+            errors.append(msg)
 
     peer_conversation_ids = set(
         re.findall(r"@\[side question \(conversation (" + GUID_RE.pattern + r")\)", raw_lower)
@@ -264,9 +341,12 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
     peer_conversation_ids.update(
         re.findall(r"is a \[conversation\]:(?:\\n|\s)+conversation id:\s*(" + GUID_RE.pattern + r")", raw_lower)
     )
+    peer_conversation_ids.update(
+        re.findall(r'\\?"rootconversationid\\?"\s*:\s*\\?"(' + GUID_RE.pattern + r')\\?"', raw_lower)
+    )
     launched_patterns = (
         r"\[agent:[^\]]+\][^\r\n]{0,200}\((" + GUID_RE.pattern + r")\)",
-        r'conversationid["\\\s:=]+(' + GUID_RE.pattern + r")",
+        r'(?<![a-z0-9_])conversationid["\\\s:=]+(' + GUID_RE.pattern + r")",
         r'failed to run agent [\\"]*(' + GUID_RE.pattern + r")",
         r'agent [\\"]*(' + GUID_RE.pattern + r')[\\"]*:',
     )
@@ -286,9 +366,14 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
         if not d.is_dir():
             continue
         created = dir_birth_time(d)
-        # Conversations created before this one are referenced/mentioned conversations,
-        # not children, and deleting this chat does not touch them.
-        if created < parent_ctime - 60:
+        if created is None:
+            msg = f"Could not read creation time of candidate linked conversation {cid} ({d}); inspecting rather than skipping."
+            priority_notes.append(msg)
+            if errors is not None:
+                errors.append(msg)
+        elif parent_ctime is not None and created < parent_ctime - 60:
+            # Conversations created before this one are referenced/mentioned conversations,
+            # not children, and deleting this chat does not touch them.
             skip_notes.append(f"Skipped {cid}: older conversation referenced in transcript (not a child).")
             continue
         if is_finalize_auditor_dir(d):
@@ -303,10 +388,13 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
             continue
         scanned += 1
         if scanned > 60:
-            priority_notes.append("WARNING: Linked-storage scan capped at 60 child conversations; deeper children may not be listed.")
+            msg = "Linked-storage scan capped at 60 child conversations; deeper children could not be verified."
+            priority_notes.append(f"WARNING: {msg}")
+            if errors is not None:
+                errors.append(msg)
             break
         loc_tag = f"linked_child_conversation:{cid}" if depth == 1 else f"linked_grandchild_conversation:{cid}"
-        found.extend(scan_dir_assets(d, loc_tag))
+        found.extend(scan_dir_assets(d, loc_tag, errors=errors))
 
         # Bounded depth-2 traversal: discover grandchild agents launched by a child subagent/workflow
         if depth < 2:
@@ -322,8 +410,11 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
                         grandchild_ids.update(re.findall(pat, child_raw))
                     for gcid in sorted(grandchild_ids - seen_cids):
                         queue.append((gcid, depth + 1))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    msg = f"Could not read child conversation transcript {child_t} for grandchild discovery: {exc!r}"
+                    priority_notes.append(msg)
+                    if errors is not None:
+                        errors.append(msg)
 
     temp_root = brain_root / "tempmediaStorage"
     temp_hits = set(
@@ -333,12 +424,19 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
         )
     )
     if temp_root.is_dir():
+        def _on_temp_err(exc):
+            msg = f"Storage inventory error scanning tempmediaStorage ({getattr(exc, 'filename', temp_root)}): {exc!r}"
+            priority_notes.append(msg)
+            if errors is not None:
+                errors.append(msg)
+
         try:
             checked = 0
-            for dirpath, _dirnames, filenames in os.walk(temp_root):
+            for dirpath, _dirnames, filenames in os.walk(temp_root, onerror=_on_temp_err):
                 for fn in filenames:
                     checked += 1
                     if checked > 2000:
+                        priority_notes.append("Note: tempmediaStorage directory walk reached 2000-file cap; regex matches still apply.")
                         break
                     full_t = pathlib.Path(dirpath) / fn
                     rel_t = str(full_t.relative_to(temp_root))
@@ -353,17 +451,26 @@ def scan_linked_storage(own_brain: pathlib.Path, transcript_file: pathlib.Path):
                         temp_hits.add(rel_posix)
                 if checked > 2000:
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = f"Storage inventory error scanning tempmediaStorage ({temp_root}): {exc!r}"
+            priority_notes.append(msg)
+            if errors is not None:
+                errors.append(msg)
 
     for name in sorted(temp_hits):
         p = temp_root / name
         if p.is_file():
+            try:
+                sz = p.stat().st_size
+            except Exception as exc:
+                sz = -1
+                if errors is not None:
+                    errors.append(f"Storage inventory stat error on temp media {p}: {exc!r}")
             found.append({
                 "location": "temp_media_storage",
                 "relative_path": name,
                 "full_path": str(p),
-                "size_bytes": p.stat().st_size,
+                "size_bytes": sz,
             })
     return found, priority_notes + skip_notes
 
@@ -592,23 +699,40 @@ def git_state(ws: str, md_path: pathlib.Path):
         return {"workspace": ws, "git_available": True, "error": repr(exc)}
 
 
+def _is_stage3_audit_workflow_call(targs: dict) -> bool:
+    """Return True if a run_workflow tool call is invoking Stage 3's audit_workflow.py."""
+    script_path = unwrap_transcript_arg(targs.get("ScriptPath"))
+    script_inline = unwrap_transcript_arg(targs.get("Script"))
+    desc = unwrap_transcript_arg(targs.get("Description"))
+    if script_path:
+        return script_path.replace("\\", "/").lower().endswith("audit_workflow.py")
+    if script_inline:
+        return False
+    return bool(desc and ("stage 3" in desc.lower() or "audit_workflow" in desc.lower()))
+
+
 def check_extract_freshness(
     extract_file: pathlib.Path,
     transcript_file: pathlib.Path,
     md_file: pathlib.Path,
     base_brain: pathlib.Path,
 ):
-    """Detect stale _finalize_extract.md snapshots (e.g., if user sent follow-up replies or
-    fixes/commands ran after Stage 1 extraction without re-running extract_session.ps1).
-    Expected Stage 2/3 activity (writing/editing md_file, running extract_session.ps1 or
-    audit_workflow.py, read_file, update_focus/steps) is allowed and never triggers false alarms."""
+    """Detect stale _finalize_extract.md snapshots (e.g., if user sent follow-up replies,
+    answered ask_question, or fixes/commands/agents/workflows ran after Stage 1 extraction
+    without re-running extract_session.ps1).
+    Expected Stage 2/3 activity (writing/editing md_file, running sole extract_session.ps1 or
+    Stage 3 audit_workflow.py, read_file, update_focus/steps) is allowed."""
     issues = []
     if not extract_file.is_file() or not transcript_file.is_file():
+        issues.append(
+            f"Could not verify extract freshness: missing file (extract={extract_file.is_file()}, transcript={transcript_file.is_file()})."
+        )
         return issues
     try:
         extract_head = extract_file.read_text(encoding="utf-8", errors="replace")[:4000]
         t_lines = transcript_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
+    except Exception as exc:
+        issues.append(f"Could not verify extract freshness (read error): {exc!r}")
         return issues
 
     snap_match = re.search(r"Transcript Snapshot:\*\*\s*(\d+)\s+lines", extract_head)
@@ -621,12 +745,16 @@ def check_extract_freshness(
             raw = t_lines[idx].strip()
             if not raw:
                 continue
+            line_no = idx + 1
             try:
                 entry = json.loads(raw)
-            except Exception:
-                continue
+            except Exception as exc:
+                issues.append(
+                    f"Stale/unverifiable _finalize_extract.md: malformed JSON at transcript line {line_no} "
+                    f"after extraction snapshot ({snap_lines} lines): {exc!r}."
+                )
+                break
             stype = str(entry.get("type") or "")
-            line_no = idx + 1
             if stype == "USER_INPUT":
                 issues.append(
                     f"Stale _finalize_extract.md: new USER_INPUT at transcript line {line_no} occurred after "
@@ -638,7 +766,7 @@ def check_extract_freshness(
                     tname = str(tc.get("name") or "")
                     targs = tc.get("args") or {}
                     if tname in ("write_file", "edit_file"):
-                        raw_p = str(targs.get("Path") or "").strip('"')
+                        raw_p = unwrap_transcript_arg(targs.get("Path"))
                         if raw_p:
                             p_obj = pathlib.Path(raw_p)
                             if norm(p_obj) != md_norm and not is_inside_dir(p_obj, scratch_dir):
@@ -648,16 +776,22 @@ def check_extract_freshness(
                                 )
                                 break
                     elif tname == "run_command":
-                        cmd_str = str(targs.get("CommandLine") or "")
-                        if "extract_session.ps1" not in cmd_str:
+                        cmd_str = targs.get("CommandLine") or ""
+                        if not is_sole_extract_command(cmd_str):
                             issues.append(
                                 f"Stale _finalize_extract.md: shell command ran at line {line_no} after extraction "
                                 f"snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
                             )
                             break
-                    elif tname in ("invoke_subagent", "swarm"):
+                    elif tname in ("ask_question", "send_message", "invoke_subagent", "swarm"):
                         issues.append(
                             f"Stale _finalize_extract.md: '{tname}' ran at line {line_no} after extraction "
+                            f"snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
+                        )
+                        break
+                    elif tname == "run_workflow" and not _is_stage3_audit_workflow_call(targs):
+                        issues.append(
+                            f"Stale _finalize_extract.md: non-audit 'run_workflow' ran at line {line_no} after extraction "
                             f"snapshot ({snap_lines} lines). Re-run extract_session.ps1 before Stage 3."
                         )
                         break
@@ -666,15 +800,21 @@ def check_extract_freshness(
     else:
         # Fallback for manual/non-PowerShell extracts without snapshot header: compare user-turn count
         t_user_steps = set()
+        malformed = 0
         for idx, raw in enumerate(t_lines):
-            if '"USER_INPUT"' not in raw:
+            if not raw.strip():
                 continue
             try:
                 entry = json.loads(raw)
                 if entry.get("type") == "USER_INPUT":
                     t_user_steps.add(entry.get("step_index", idx))
             except Exception:
-                pass
+                malformed += 1
+        if malformed > 0:
+            issues.append(
+                f"Could not verify extract freshness: {malformed} malformed JSON line(s) in transcript.jsonl."
+            )
+            return issues
         try:
             full_ext = extract_file.read_text(encoding="utf-8", errors="replace")
             sec3 = re.search(r"(?ms)^##\s+3\.\s+All User Turns\b(.*?)(?:^##\s+|\Z)", full_ext)
@@ -685,9 +825,109 @@ def check_extract_freshness(
                         f"Stale _finalize_extract.md: transcript has {len(t_user_steps)} user turns vs "
                         f"{ext_user_count} in extract. Re-run extract_session.ps1 before Stage 3."
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            issues.append(f"Could not verify extract freshness (fallback read error): {exc!r}")
     return issues
+
+
+def check_transcript_canaries(transcript_file: pathlib.Path, extract_file: pathlib.Path):
+    """Detect Antigravity transcript schema drift or Stage 1 parser/inventory canaries
+    so silent format changes fail closed instead of producing optimistic verdicts."""
+    blockers = []
+    if not transcript_file.is_file():
+        return [f"Format-drift canary: transcript file missing ({transcript_file})."]
+    try:
+        raw_lines = [
+            ln for ln in transcript_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+        ]
+    except Exception as exc:
+        return [f"Format-drift canary: could not read transcript ({exc!r})."]
+    if not raw_lines:
+        return ["Format-drift canary: transcript.jsonl is empty (0 non-blank lines)."]
+
+    parsed_entries = []
+    parse_errors = 0
+    for raw in raw_lines:
+        try:
+            parsed_entries.append(json.loads(raw))
+        except Exception:
+            parse_errors += 1
+
+    user_or_planner = 0
+    generic_steps = 0
+    non_self_tool_calls = 0
+    completed_non_self_commands = 0
+    recognized_cmd_outcomes = 0
+
+    for i, obj in enumerate(parsed_entries):
+        stype = str(obj.get("type") or "")
+        if stype in ("USER_INPUT", "PLANNER_RESPONSE"):
+            user_or_planner += 1
+            if stype == "PLANNER_RESPONSE":
+                tcs = obj.get("tool_calls") or []
+                turn_cmds = 0
+                for tc in tcs:
+                    tname = str(tc.get("name") or "")
+                    targs = tc.get("args") or {}
+                    if tname == "run_command":
+                        if not is_sole_extract_command(targs.get("CommandLine") or ""):
+                            turn_cmds += 1
+                            non_self_tool_calls += 1
+                    elif tname and tname not in ("update_focus", "update_steps"):
+                        non_self_tool_calls += 1
+                if turn_cmds > 0:
+                    # Count commands as completed only when the turn has following GENERIC result(s)
+                    turn_generics = 0
+                    for nxt in parsed_entries[i + 1:]:
+                        nt = str(nxt.get("type") or "")
+                        if nt in ("USER_INPUT", "PLANNER_RESPONSE"):
+                            break
+                        if nt == "GENERIC":
+                            turn_generics += 1
+                    if turn_generics >= len(tcs):
+                        completed_non_self_commands += turn_cmds
+        elif stype == "GENERIC":
+            generic_steps += 1
+            content = str(obj.get("content") or "")
+            status = str(obj.get("status") or "")
+            if (
+                obj.get("exit_code") is not None
+                or status in ("RUNNING", "ERROR", "CANCELLED", "CANCELED")
+                or re.search(
+                    r"Command exited with code -?\d+|No output from the command|running as a background task",
+                    content,
+                )
+            ):
+                recognized_cmd_outcomes += 1
+
+    if parse_errors > 0:
+        blockers.append(
+            f"Format-drift canary: {parse_errors} malformed JSON line(s) in transcript.jsonl; transcript integrity cannot be guaranteed."
+        )
+    if user_or_planner == 0:
+        blockers.append(
+            f"Format-drift canary: transcript.jsonl has {len(raw_lines)} line(s) but 0 recognized USER_INPUT/PLANNER_RESPONSE entries — transcript schema may have changed."
+        )
+    if non_self_tool_calls >= 2 and generic_steps == 0:
+        blockers.append(
+            f"Format-drift canary: {non_self_tool_calls} tool call(s) found in PLANNER_RESPONSE but 0 GENERIC result steps — tool result schema may have changed."
+        )
+    if completed_non_self_commands >= 1 and recognized_cmd_outcomes == 0:
+        blockers.append(
+            f"Format-drift canary: {completed_non_self_commands} completed shell command(s) ran, but 0 command exit statuses matched — exit-code format may have changed."
+        )
+
+    if extract_file.is_file():
+        try:
+            ext_text = extract_file.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?m)^##\s+0\.\s+Format-Drift / Parser Canaries\b", ext_text):
+                blockers.append(
+                    "Format-drift canary: Stage 1 extractor reported parser/inventory canary warnings in _finalize_extract.md (Section 0)."
+                )
+        except Exception as exc:
+            blockers.append(f"Format-drift canary: could not read extract file for canary check ({exc!r}).")
+
+    return blockers
 
 
 def extract_handoff_caveats(md_text: str, ws_git_states: list, audit_results: dict = None):
@@ -783,12 +1023,13 @@ if is_inside_dir(md_p, brain_p) or is_inside_dir(md_p, brain_p.parent):
 
 if not dry_run:
     host_blockers.extend(check_extract_freshness(extract_p, transcript_p, md_p, brain_p))
+    host_blockers.extend(check_transcript_canaries(transcript_p, extract_p))
 
 md_full_text = md_p.read_text(encoding="utf-8") if md_p.is_file() else ""
 # Only strip a trailing audit stamp footer at the very end of the file so inline mentions
 # of the marker text inside the body can never truncate the Markdown under audit.
 md_text = STAMP_FOOTER_RE.sub("", md_full_text).rstrip() + "\n" if md_full_text else ""
-md_sha256 = hashlib.sha256(md_text.encode("utf-8")).hexdigest()[:16] if md_text else ""
+md_fingerprint = hashlib.sha256(md_text.encode("utf-8")).hexdigest()[:16] if md_text else ""
 
 if md_text:
     host_blockers.extend(scan_potential_secrets(md_text))
@@ -798,9 +1039,9 @@ referenced_path_checks = (
 )
 git_states = [git_state(ws, md_p) for ws in workspace_paths]
 
-own_assets = scan_dir_assets(brain_p, "this_conversation_storage")
+own_assets = scan_dir_assets(brain_p, "this_conversation_storage", errors=host_blockers)
 linked_assets, linked_notes = scan_linked_storage(
-    brain_p, transcript_full_p if transcript_full_p.is_file() else transcript_p
+    brain_p, transcript_full_p if transcript_full_p.is_file() else transcript_p, errors=host_blockers
 )
 
 disposable_keys = set()
@@ -965,7 +1206,7 @@ RULES:
 
 READ COMPLETELY:
 1. Extracted session record: `{extract_path}`
-2. Staged copy of the distilled Markdown file (real durable path: `{markdown_path}`, sha256 prefix: `{md_sha256}`): `{audit_md_read_path}`
+2. Staged copy of the distilled Markdown file (real durable path: `{markdown_path}`, body fingerprint (16-hex LF): `{md_fingerprint}`): `{audit_md_read_path}`
 - Where the extracted record marks content `[TRUNCATED]` or `[excerpted ...]` and the full content could matter, read ONLY those specific lines of `{transcript_full_path}` (StartLine/EndLine = the cited line number).
 
 User-accepted open loops from the Stage 1 checkpoint:
@@ -1009,7 +1250,7 @@ RULES:
 {COMMON_RULES}
 - Do NOT read `transcript.jsonl`, `transcript_full.jsonl`, `_finalize_extract.md`, or raw files inside `.user_uploaded/` (the Transcript Fidelity Auditor verifies source fidelity; judge the Markdown completely cold against Host-Verified Disk Facts A–F).
 
-READ COMPLETELY: staged copy of the distilled Markdown file (real durable path: `{markdown_path}`, sha256 prefix: `{md_sha256}`): `{audit_md_read_path}`
+READ COMPLETELY: staged copy of the distilled Markdown file (real durable path: `{markdown_path}`, body fingerprint (16-hex LF): `{md_fingerprint}`): `{audit_md_read_path}`
 Active workspace(s): {ws_text}
 This conversation's storage (deleted with the chat): `{brain_dir}`
 
@@ -1066,8 +1307,9 @@ async def run_audits(scope, audit_md_read_path: str):
     if not tasks:
         raise ValueError("No valid auditors requested.")
     results_list = await parallel(tasks, lambda pair: pair[1])
-    log("Audit tokens used:", tokens_used(scope))
-    return {pair[0]: res for pair, res in zip(tasks, results_list)}
+    spent = tokens_used(scope)
+    log("Audit tokens used:", spent)
+    return {pair[0]: res for pair, res in zip(tasks, results_list)}, spent
 
 
 def compute_verdict_summary(
@@ -1088,6 +1330,11 @@ def compute_verdict_summary(
             transcript_blockers.extend(t_res.get(k) or [])
         if transcript_blockers:
             t_res["safe_to_delete"] = False
+        elif t_res.get("safe_to_delete") is not True:
+            local_host_blockers.append(
+                "Transcript Fidelity Auditor returned safe_to_delete=false without listing any blocking findings; "
+                "re-run Stage 3 audit to obtain actionable findings or a clean pass."
+            )
 
     c_res = audit_results.get("cold_reader")
     if c_res is not None:
@@ -1096,6 +1343,11 @@ def compute_verdict_summary(
         assets_to_download.extend(c_res.get("assets_requiring_download") or [])
         if cold_reader_blockers or assets_to_download:
             c_res["safe_to_delete"] = False
+        elif c_res.get("safe_to_delete") is not True:
+            local_host_blockers.append(
+                "Cold-Reader & Reality Auditor returned safe_to_delete=false without listing any blocking findings or downloadable assets; "
+                "re-run Stage 3 audit to obtain actionable findings or a clean pass."
+            )
 
     # Deterministic floor for protected non-scratch assets (artifacts, .user_uploaded/, linked children,
     # temp_media_storage) that were neither marked disposable by the user nor SHA-256-matched to a durable copy.
@@ -1174,8 +1426,10 @@ def compute_verdict_summary(
 common_report = {
     "round": round_num,
     "markdown_path": markdown_path,
-    "markdown_sha256": md_sha256,
+    "body_fingerprint": md_fingerprint,
+    "markdown_sha256": md_fingerprint,
     "auditor_model": auditor_model,
+    "auditor_max_tokens": auditor_max_tokens,
     "storage_inventory": prompt_storage_inventory,
     "protected_non_scratch_assets_count": len(protected_non_scratch_assets),
     "acknowledged_disposable": prompt_acknowledged_disposable,
@@ -1193,6 +1447,7 @@ if dry_run:
         "markdown_exists": md_p.exists(),
         "markdown_inside_conversation_storage": is_inside_dir(md_p, brain_p) or is_inside_dir(md_p, brain_p.parent),
         "host_blockers": host_blockers,
+        "canary_warnings": check_transcript_canaries(transcript_p, extract_p),
         "handoff_caveats": extract_handoff_caveats(md_text, git_states),
         "prompt_lengths": {
             "transcript": len(build_transcript_prompt(str(staged_md_path))),
@@ -1202,11 +1457,13 @@ if dry_run:
     }, indent=2, ensure_ascii=False))
 else:
     audit_results = None
+    audit_tokens_spent = None
     staged_md_path.parent.mkdir(parents=True, exist_ok=True)
     staged_md_path.write_text(md_text, encoding="utf-8")
     try:
-        audit_results = await with_budget(
+        audit_results, audit_tokens_spent = await with_budget(
             lambda scope: run_audits(scope, str(staged_md_path)),
+            max_tokens=auditor_max_tokens,
             max_agents=4,
             max_seconds=1800,
         )
@@ -1249,5 +1506,6 @@ else:
         )
         print(json.dumps({
             **summary,
+            "audit_tokens_used": audit_tokens_spent,
             **common_report,
         }, indent=2, ensure_ascii=False))
