@@ -74,6 +74,7 @@ workspace: "<workspace path or none>"
 ## Appendix: Ephemeral File Inventory *(Include ONLY when >10 undownloaded files remain in conversation storage, so the top layer stays a 10-second human glance)*
 - <Itemized key documents/dumps + grouped batch summary for bulk screenshots (folder path, count, size range)>
 
+<!-- Written automatically and atomically by Stage 3 (audit_workflow.py) after verifying body_fingerprint; do not add manually in Stage 2. -->
 <!-- finalize-audit-stamp -->
 ---
 *Finalization Audit: `<verdict_ceiling>` | Audited: YYYY-MM-DD | Rounds: `<N>` | Auditor tier: `<auditor_model>` | Body fingerprint (16-hex LF): `<body_fingerprint>`*

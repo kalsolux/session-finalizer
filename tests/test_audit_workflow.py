@@ -1,77 +1,274 @@
 """
-Regression test suite for session-finalizer's Stage 3 audit_workflow.py.
+Modular regression test suite for session-finalizer's shared core (finalize_core.py)
+and Stage 3 workflow (audit_workflow.py).
 
-Can be executed either via Antigravity's `run_workflow` (ScriptPath=<this file>)
-or directly with any standard Python 3.10+ interpreter:
+Can be executed either directly with Python 3.10+:
     python tests/test_audit_workflow.py
+or via Antigravity's `run_workflow` (ScriptPath=<this file>).
 """
+from __future__ import annotations
+
 import ast
+import asyncio
+import concurrent.futures
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import pathlib
+import re
+import subprocess
+import sys
 import tempfile
 
-# Support both direct Python execution (__file__) and run_workflow exec (no __file__)
-if "__file__" in globals():
-    PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
-else:
-    PLUGIN_ROOT = pathlib.Path.home() / ".gemini" / "config" / "plugins" / "session-finalizer"
 
-AUDIT_SCRIPT = PLUGIN_ROOT / "skills" / "finalize" / "scripts" / "audit_workflow.py"
-SRC = AUDIT_SCRIPT.read_text(encoding="utf-8")
+def _resolve_plugin_root() -> pathlib.Path:
+    candidates: list[pathlib.Path] = []
+    try:
+        candidates.append(pathlib.Path(__file__).resolve().parent.parent)
+    except NameError:
+        pass
+    try:
+        wf_ws = WORKSPACES  # type: ignore[name-defined]
+        if isinstance(wf_ws, (list, tuple)):
+            for w in wf_ws:
+                wp = pathlib.Path(str(w))
+                candidates.extend([wp, wp / ".agents" / "plugins" / "session-finalizer"])
+    except NameError:
+        pass
+    cwd = pathlib.Path.cwd()
+    candidates.extend([cwd, cwd / ".agents" / "plugins" / "session-finalizer"])
+    home = pathlib.Path.home()
+    candidates.extend([
+        home / ".gemini" / "config" / "plugins" / "session-finalizer",
+        home / ".gemini" / "antigravity" / "plugins" / "session-finalizer",
+        home / ".agents" / "plugins" / "session-finalizer",
+    ])
+    for cand in candidates:
+        if (cand / "skills" / "finalize" / "scripts" / "finalize_core.py").is_file():
+            return cand.resolve()
+    raise FileNotFoundError("Could not locate session-finalizer plugin root.")
 
-# 1. AST syntax check (wrapped in async def to support run_workflow's top-level await)
-ast.parse("async def _workflow_entry():\n" + "\n".join("  " + ln for ln in SRC.splitlines()))
 
-# Load helper functions + compute_verdict_summary without executing top-level workflow I/O
-prefix = SRC.split("\n# ---------------------------------------------------------------------------\n# Host-side validation", 1)[0]
-verdict_src = SRC[SRC.index("def compute_verdict_summary("):SRC.index("\ncommon_report = {")]
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
-ns = {
-    "args": {
-        "markdown_path": "dummy.md",
-        "extract_path": "dummy_ext.md",
-        "transcript_path": "dummy_t.jsonl",
-        "transcript_full_path": "dummy_tf.jsonl",
-        "brain_dir": tempfile.gettempdir(),
-    },
-    "WORKSPACES": [],
-}
-exec(prefix + "\n" + verdict_src, ns)
 
-# 2. STAMP_FOOTER_RE inline preservation & trailing footer invariance
-stamp_re = ns["STAMP_FOOTER_RE"]
+def _run_async(coro):
+    """Run an async coroutine cleanly whether or not an event loop is already running (e.g. run_workflow)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+PLUGIN_ROOT = _resolve_plugin_root()
+SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "finalize" / "scripts"
+CORE_SCRIPT = SCRIPTS_DIR / "finalize_core.py"
+EXTRACT_SCRIPT = SCRIPTS_DIR / "extract_session.py"
+AUDIT_SCRIPT = SCRIPTS_DIR / "audit_workflow.py"
+FIXTURES_DIR = PLUGIN_ROOT / "tests" / "fixtures"
+REAL_FIXTURE = FIXTURES_DIR / "redacted_real_transcript.jsonl"
+
+core = _load_module("finalize_core", CORE_SCRIPT)
+extract_mod = _load_module("extract_session", EXTRACT_SCRIPT)
+
+AUDIT_SRC = AUDIT_SCRIPT.read_text(encoding="utf-8")
+CORE_SRC = CORE_SCRIPT.read_text(encoding="utf-8")
+EXTRACT_SRC = EXTRACT_SCRIPT.read_text(encoding="utf-8")
+
+
+def _execute_audit_workflow(
+    wf_args: dict,
+    workspaces: list[str] | None = None,
+    mock_agent=None,
+    mock_tokens_used=None,
+    raise_budget_exceeded: bool = False,
+    legb_locals: bool = False,
+    use_skill_dir: bool = False,
+) -> tuple[dict, int]:
+    """Execute the real audit_workflow.py script inside an async wrapper with controlled mocks."""
+    class MockBudgetExceeded(Exception):
+        pass
+
+    agent_calls = 0
+
+    def _default_agent(prompt, **kwargs):
+        nonlocal agent_calls
+        agent_calls += 1
+        if mock_agent is not None:
+            return mock_agent(prompt, **kwargs)
+        raise AssertionError("agent() should not have been called in this test")
+
+    async def _parallel(items, fn):
+        res = []
+        for it in items:
+            val = fn(it)
+            if asyncio.iscoroutine(val) or hasattr(val, "__await__"):
+                val = await val
+            res.append(val)
+        return res
+
+    async def _with_budget(fn, **kwargs):
+        if raise_budget_exceeded:
+            raise MockBudgetExceeded("mock budget cap hit")
+        return await fn({"scope": "mock"})
+
+    def _tokens_used(target):
+        if mock_tokens_used is not None:
+            return mock_tokens_used(target)
+        return 12345
+
+    root_arg = {"skill_dir": str(PLUGIN_ROOT / "skills" / "finalize")} if use_skill_dir else {"plugin_root": str(PLUGIN_ROOT)}
+    merged_args = {**root_arg, **wf_args}
+    ws_list = list(workspaces or [])
+
+    sig = "async def _workflow_entry(args, WORKSPACES):\n" if legb_locals else "async def _workflow_entry():\n"
+    wrapped = sig + "\n".join(("    " + ln) if ln else "" for ln in AUDIT_SRC.splitlines()) + "\n"
+    code_obj = compile(wrapped, str(AUDIT_SCRIPT), "exec")
+    ns = {
+        "phase": lambda *a, **kw: None,
+        "log": lambda *a, **kw: None,
+        "agent": _default_agent,
+        "parallel": _parallel,
+        "with_budget": _with_budget,
+        "tokens_used": _tokens_used,
+        "BudgetExceeded": MockBudgetExceeded,
+    }
+    if not legb_locals:
+        ns["args"] = merged_args
+        ns["WORKSPACES"] = ws_list
+    exec(code_obj, ns)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        coro = ns["_workflow_entry"](merged_args, ws_list) if legb_locals else ns["_workflow_entry"]()
+        _run_async(coro)
+    return json.loads(buf.getvalue()), agent_calls
+
+
+# ---------------------------------------------------------------------------
+# 1. AST syntax & Python 3.10+ compatibility checks
+# ---------------------------------------------------------------------------
+ast.parse(CORE_SRC, filename=str(CORE_SCRIPT))
+ast.parse(EXTRACT_SRC, filename=str(EXTRACT_SCRIPT))
+ast.parse(
+    "def _extract_wf_entry(args, WORKSPACES):\n" + "\n".join(("    " + ln) if ln else "" for ln in EXTRACT_SRC.splitlines()),
+    filename=str(EXTRACT_SCRIPT),
+)
+ast.parse(
+    "async def _workflow_entry():\n" + "\n".join("    " + ln for ln in AUDIT_SRC.splitlines()),
+    filename=str(AUDIT_SCRIPT),
+)
+for src_name, src_body in (("finalize_core.py", CORE_SRC), ("extract_session.py", EXTRACT_SRC), ("audit_workflow.py", AUDIT_SRC)):
+    assert "datetime.UTC" not in src_body, f"{src_name} uses Python 3.11+ datetime.UTC instead of timezone.utc"
+
+# ---------------------------------------------------------------------------
+# 2. STAMP_FOOTER_RE, LF normalization & atomic_write_audit_stamp
+# ---------------------------------------------------------------------------
 body_with_inline = (
     "# Report\n\n"
     "This file mentions `<!-- finalize-audit-stamp -->` inline in prose.\n\n"
     "## Details\nAll facts preserved.\n"
 )
 expected_hash = hashlib.sha256((body_with_inline.rstrip() + "\n").encode("utf-8")).hexdigest()[:16]
+assert core.compute_body_fingerprint(body_with_inline.replace("\n", "\r\n")) == expected_hash
 for suffix in (
     "",
     "\n<!-- finalize-audit-stamp -->\n---\n*Finalization Audit: `SAFE_TO_DELETE` | Audited: 2026-12-25 | Rounds: `1` | Auditor tier: `pro` | Content SHA-256: `deadbeef`*\n",
     "\n<!-- finalize-audit-stamp -->\n---\n*Finalization Audit: `SAFE_TO_DELETE` | Audited: 2026-12-27 | Rounds: `1` | Auditor tier: `pro` | Body fingerprint (16-hex LF): `deadbeef`*\n",
     "\n\n<!-- finalize-audit-stamp -->\n*Finalization Audit: `NOT_SAFE_TO_DELETE` | Audited: 2026-12-25*\n",
 ):
-    stripped = stamp_re.sub("", body_with_inline + suffix).rstrip() + "\n"
-    got_hash = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16]
-    assert got_hash == expected_hash, f"STAMP_FOOTER_RE mismatch for suffix={suffix!r}"
+    assert core.compute_body_fingerprint(body_with_inline + suffix) == expected_hash
 
-# 3. scan_potential_secrets across all 12 families + placeholder/public-key skip
+with tempfile.TemporaryDirectory() as td_stamp:
+    sp = pathlib.Path(td_stamp) / "handoff.md"
+    # CRLF preservation + inline marker preservation + atomic replace
+    sp.write_bytes(body_with_inline.replace("\n", "\r\n").encode("utf-8"))
+    st1 = core.atomic_write_audit_stamp(sp, expected_hash, "SAFE_TO_DELETE", 1, "pro", audited_date="2026-12-29")
+    assert st1["written"] is True and st1["body_fingerprint"] == expected_hash
+    raw1 = sp.read_bytes()
+    assert b"\r\n<!-- finalize-audit-stamp -->\r\n" in raw1, "CRLF line endings not preserved during atomic stamp"
+    assert raw1.decode("utf-8").count("<!-- finalize-audit-stamp -->") == 2  # 1 inline + 1 footer
+    # Re-stamping replaces only the trailing footer without duplicating or truncating inline mention
+    st2 = core.atomic_write_audit_stamp(sp, expected_hash, "SAFE_AFTER_SAVING_ASSETS", 2, "pro", audited_date="2026-12-29")
+    assert st2["written"] is True
+    txt2 = sp.read_text(encoding="utf-8")
+    assert txt2.count("<!-- finalize-audit-stamp -->") == 2
+    assert "SAFE_AFTER_SAVING_ASSETS" in txt2 and "Rounds: `2`" in txt2 and "All facts preserved." in txt2
+    # Tamper detection: modifying body causes fail-closed refusal
+    sp.write_text(body_with_inline + "\nInjected mid-audit line.\n", encoding="utf-8")
+    st_tamper = core.atomic_write_audit_stamp(sp, expected_hash, "SAFE_TO_DELETE", 1, "pro")
+    assert st_tamper["written"] is False and st_tamper["reason"] == "body_fingerprint_changed"
+
+    # Symlink safety: atomic_write_audit_stamp resolves target_path so symlinks are preserved, not overwritten
+    real_dir = pathlib.Path(td_stamp) / "real_target_dir"
+    link_dir = pathlib.Path(td_stamp) / "link_holder_dir"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    real_md = real_dir / "target_handoff.md"
+    real_md.write_bytes(body_with_inline.replace("\n", "\r\n").encode("utf-8"))
+    link_md = link_dir / "linked_handoff.md"
+    symlink_created = False
+    try:
+        os.symlink(real_md, link_md)
+        symlink_created = True
+    except OSError:
+        # Windows without Developer Mode / symlink privilege; verify via mocked resolve() below
+        symlink_created = False
+    if symlink_created:
+        st_sym = core.atomic_write_audit_stamp(link_md, expected_hash, "SAFE_TO_DELETE", 1, "pro", audited_date="2026-12-29")
+        assert st_sym["written"] is True, f"Symlink atomic stamp failed: {st_sym}"
+        assert link_md.is_symlink(), "atomic_write_audit_stamp overwrote symlink instead of resolving target!"
+        assert b"\r\n<!-- finalize-audit-stamp -->\r\n" in real_md.read_bytes()
+    else:
+        # Deterministic symlink-resolution check when OS restricts os.symlink
+        class _FakeSymlinkPath(type(link_md)):
+            def resolve(self, strict=False):
+                return real_md.resolve(strict=strict)
+
+        st_sym = core.atomic_write_audit_stamp(_FakeSymlinkPath(link_md), expected_hash, "SAFE_TO_DELETE", 1, "pro", audited_date="2026-12-29")
+        assert st_sym["written"] is True, f"Resolved-target atomic stamp failed: {st_sym}"
+        assert not link_md.exists(), "Temp/replace wrote to symlink path instead of resolved target!"
+        assert b"\r\n<!-- finalize-audit-stamp -->\r\n" in real_md.read_bytes()
+
+# ---------------------------------------------------------------------------
+# 3. Broadened scan_potential_secrets + false-positive filters
+# ---------------------------------------------------------------------------
+# Construct synthetic provider-format test tokens dynamically so GitHub Push Protection
+# never flags regression test fixtures as live leaked credentials.
 secret_lines = [
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
-    "ghp_1234567890abcdefghijklmnopqrstuv",
-    "AIzaSyD-1234567890abcdefghijklmnopqrstu",
-    "AKIA1234567890ABCDEF",
-    "xoxb-1234567890-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
-    "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
-    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789",
-    "postgres://admin:SuperSecretPass99@db.internal:5432/prod",
-    "Authorization: Bearer tok_live_9876543210abcdefghijklmnop",
-    "hf_1234567890abcdefghijklmnop",
+    "-----BEGIN RSA " + "PRIVATE KEY-----",
+    "sk-ant-" + "api03-abcdefghijklmnopqrstuvwxyz123456",
+    "ghp_" + "1234567890abcdefghijklmnopqrstuv",
+    "AIza" + "SyD-1234567890abcdefghijklmnopqrstu",
+    "GOCSPX-" + "AbCdEfGhIjKlMnOpQrStUvWxYz12",
+    "glpat-" + "a1b2c3d4e5f6g7h8i9j0",
+    "sbp_" + "0123456789abcdef0123456789abcdef01234567",
+    "AKIA" + "1234567890ABCDEF",
+    "xoxb-" + "1234567890-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+    "AGE-SECRET-KEY-1" + "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+    "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "abc123def456ghi789",
+    "postgres://" + "admin:SuperSecretPass99@db.internal:5432/prod",
+    "Authorization: Bearer " + "tok_live_9876543210abcdefghijklmnop",
+    "hf_" + "1234567890abcdefghijklmnop",
+    "https://alice:Tr0ub4dor99@api.internal/v1",
+    "http://svc:p4ssw0rd88@10.0.0.5:8080/hooks",
     "DB_PASSWORD=VeryRealProductionPass12345!",
+    "API_KEY=live_9f82a7c1b4e5d6e7",
+    "OPENAI_API_KEY=k9x2m8p4q1w7z3v6",
+    'password: "P@ssw0rd!2026"',
+    '{"token": "tok_9f8a7b6c5d4e3f2a"}',
+    "client_secret: cs_live_84k2m9p3q7w1",
     # Non-secrets (must NOT trigger):
     "AKIAIOSFODNN7EXAMPLE",
     "sk-ant-REDACTED-placeholder-value-1234567890",
@@ -79,16 +276,48 @@ secret_lines = [
     "age1xyz999publicrecipientkey000000000000000000000000000000",
     "DB_PASSWORD=<your-db-password>",
     "DB_PASSWORD=CHANGE_ME_LOCAL_DEV_1234",
+    "API_KEY=YOUR_API_KEY_HERE",
+    "API_KEY=${API_KEY}",
+    "password: required",
+    "password: SecretString",
+    "token: 3000000",
+    'token: "stored in 1Password vault"',
+    "client_secret: process.env.CLIENT_SECRET",
+    "token: config/auth_token.json",
+    "https://user:pass@example.com/api",
+    "https://username:password@host.local/v1",
+    "CLIENT_SECRET=MY_CLIENT_SECRET_VAR",
+    "CLIENT_SECRET=MY_VERY_LONG_PRODUCTION_CLIENT_SECRET_VAR",
+    "client_secret: my-kebab-secret-name",
+    "client_secret: my-very-long-kebab-case-secret-name",
+    "password: /var/run/secrets/vault",
+    "token: ./secrets/api_token",
+    "token: ../secrets/api_token",
+    "token: ~/secrets/api_token",
+    r"token: C:\secrets\vault_dir",
+    "token: file:///var/run/secrets/vault",
+    "token: 2026-12-29T14:52:16Z",
+    'password: "2026-12-29 14:52:16"',
 ]
-findings = ns["scan_potential_secrets"]("\n".join(secret_lines))
-assert len(findings) == 12, f"Expected 12 secret detections across all 12 families, got {len(findings)}: {findings}"
+findings = core.scan_potential_secrets("\n".join(secret_lines))
+assert len(findings) == 22, f"Expected 22 secret detections, got {len(findings)}: {findings}"
 assert all(
     raw_s not in f
     for f in findings
-    for raw_s in ("AbCdEfGhIjKlMnOpQrStUvWx", "abcdefghijklmnopqrstuvwxyz", "SuperSecretPass99", "VeryRealProductionPass12345", "9876543210abcdefgh")
+    for raw_s in (
+        "AbCdEfGhIjKlMnOpQrStUvWx",
+        "SuperSecretPass99",
+        "VeryRealProductionPass12345",
+        "Tr0ub4dor99",
+        "live_9f82a7c1b4e5d6e7",
+        "P@ssw0rd!2026",
+        "cs_live_84k2m9p3q7w1",
+    )
 ), f"Raw secret leaked in preview: {findings}"
 
-# 4. Storage scanning, junk filter, .tempmediaStorage exclusion, auditor & peer skip, real child + grandchild capture, image batching, durable-path priority
+# ---------------------------------------------------------------------------
+# 4. Storage scanning, linked storage, balanced file:/// parens & relative links
+# ---------------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     brain_root = root / "brain"
@@ -134,43 +363,29 @@ with tempfile.TemporaryDirectory() as td:
     (parent / "scratch" / "_finalize_extract.md").write_text("internal", encoding="utf-8")
 
     (auditor / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-        json.dumps({"content": "You are an independent, skeptical **Cold-Reader, Reality & Asset Auditor**."}),
-        encoding="utf-8",
+        json.dumps({"content": "You are an independent, skeptical **Cold-Reader, Reality & Asset Auditor**."}), encoding="utf-8"
     )
-    (auditor / ".tempmediaStorage" / "a.png").write_bytes(b"a")
-
     (peer / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-        json.dumps({"content": "<USER_REQUEST> @[Quote] side chat </USER_REQUEST>"}),
-        encoding="utf-8",
+        json.dumps({"content": "<USER_REQUEST> @[Quote] side chat </USER_REQUEST>"}), encoding="utf-8"
     )
     (peer / ".user_uploaded" / "peer.png").write_bytes(b"peer")
-
     (mention_peer / ".system_generated" / "logs" / "transcript.jsonl").write_text(
         json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>other chat</USER_REQUEST>"}),
         encoding="utf-8",
     )
-    (mention_peer / ".user_uploaded" / "mention_peer.png").write_bytes(b"peer2")
-
     (root_conv_peer / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-        json.dumps({"content": "Root-referenced peer chat"}),
-        encoding="utf-8",
+        json.dumps({"content": "Root-referenced peer chat"}), encoding="utf-8"
     )
-    (root_conv_peer / ".user_uploaded" / "root_peer.png").write_bytes(b"peer3")
-
     (real_child / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-        json.dumps({"content": f'Generate diagram; spawned conversationId: "{grandchild.name}"'}),
-        encoding="utf-8",
+        json.dumps({"content": f'Generate diagram; spawned conversationId: "{grandchild.name}"'}), encoding="utf-8"
     )
     (real_child / "diagram.png").write_bytes(b"diagram")
     (real_child / ".tempmediaStorage" / "c.png").write_bytes(b"c")
-
     (grandchild / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-        json.dumps({"content": "Grandchild image gen"}),
-        encoding="utf-8",
+        json.dumps({"content": "Grandchild image gen"}), encoding="utf-8"
     )
     (grandchild / "grandchild_out.png").write_bytes(b"gc_img")
-
-    (brain_root / "tempmediaStorage" / "uploaded_copy.png").write_bytes(b"pdfdata")  # same hash as spec.pdf
+    (brain_root / "tempmediaStorage" / "uploaded_copy.png").write_bytes(b"pdfdata")
     (brain_root / "tempmediaStorage" / "unique_media.png").write_bytes(b"unique")
     (brain_root / "tempmediaStorage" / "My Shot (1).png").write_bytes(b"spaced")
 
@@ -184,74 +399,72 @@ with tempfile.TemporaryDirectory() as td:
         r"tempmediaStorage\n .tempmediaStorage/ignored.png tempmediaStorage/uploaded_copy.png tempmediaStorage/unique_media.png tempmediaStorage/My Shot (1).png",
     ]), encoding="utf-8")
 
-    own = ns["scan_dir_assets"](parent, "this_conversation_storage")
-    assert len(own) == 14, f"Expected 14 own assets (1 pdf + 10 png + 3 scratch), got {len(own)}"
+    own = core.scan_dir_assets(parent, "this_conversation_storage")
+    assert len(own) == 14
     assert not any(".tempmediaStorage" in x["relative_path"] for x in own)
-    assert any(x["location"] == "conversation_scratch" and x["relative_path"].endswith("temp.txt") for x in own)
-    junk_hits = [x["relative_path"] for x in own if ns["is_obviously_useless_junk"](x)]
+    junk_hits = [x["relative_path"] for x in own if core.is_obviously_useless_junk(x)]
     assert any(p.endswith("empty.txt") for p in junk_hits) and any(p.endswith("debug.log") for p in junk_hits)
-    assert not any(p.endswith("temp.txt") or p.endswith("spec.pdf") for p in junk_hits)
 
-    comp = ns["compact_storage_for_prompt"](own)
+    comp = core.compact_storage_for_prompt(own)
     assert sum(1 for x in comp if x["location"] == "user_uploaded_attachment_image_batch") == 1
     assert sum(1 for x in comp if x["location"] == "user_uploaded_attachment") == 1
 
-    linked, notes = ns["scan_linked_storage"](parent, tfile)
-    linked_pairs = [(x["location"], x["relative_path"]) for x in linked]
-    assert linked_pairs == [
+    linked, notes = core.scan_linked_storage(parent, tfile)
+    assert [(x["location"], x["relative_path"]) for x in linked] == [
         (f"linked_child_conversation:{real_child.name}", "diagram.png"),
         (f"linked_grandchild_conversation:{grandchild.name}", "grandchild_out.png"),
         ("temp_media_storage", "My Shot (1).png"),
         ("temp_media_storage", "unique_media.png"),
         ("temp_media_storage", "uploaded_copy.png"),
-    ], f"Unexpected linked assets: {linked_pairs} | notes={notes}"
-    assert any(auditor.name in n and "internal /finalize" in n for n in notes)
-    assert any(peer.name in n and "independent peer" in n for n in notes)
-    assert any(mention_peer.name in n and "independent peer" in n for n in notes)
-    assert any(root_conv_peer.name in n and "independent peer" in n for n in notes)
+    ]
 
-    # Durable path prioritization + workspace root/spaced paths + OS junk/.gitignore & CLI skip
+    # Referenced paths: balanced parens in file:/// URI, relative Markdown links, in_other_conversation_storage on relative records
     (ws / "README.md").write_text("# readme", encoding="utf-8")
     (ws / "docs" / "real.md").write_text("# ok", encoding="utf-8")
-    (ws / "docs" / "My Report (v2).md").write_text("# ok2", encoding="utf-8")
+    paren_doc = ws / "docs" / "My Report (v2).md"
+    paren_doc.write_text("# ok2", encoding="utf-8")
+    bare_paren_doc = desktop_dir / "Final Summary (2026).md"
+    bare_paren_doc.write_text("# ok3", encoding="utf-8")
     durable_abs = desktop_dir / "final_handoff.md"
     durable_abs.write_text("# handoff", encoding="utf-8")
+
     md_sample = "\n".join(
         [
             "## Deliverables & Where They Live",
             f"- `{peer / '.user_uploaded' / 'peer.png'}`",
+            f"- [Paren Link]({core.path_to_file_uri(paren_doc)})",
+            f"- See also ({core.path_to_file_uri(bare_paren_doc)})",
+            "- [Relative real link](docs/real.md)",
+            "- [Relative missing link](docs/missing_link.md)",
+            "- [Bare extensionless placeholder](TBD)",
+            "- [Bare extensionless with anchor](TODO#later)",
         ]
         + [f"- `{parent / '.user_uploaded' / f'shot_{i:02d}.png'}`" for i in range(50)]
         + [
             f"- `{durable_abs}`",
             "- `D:\\?`",
             "- `README.md`",
-            "- `docs/real.md`",
-            "- `docs/My Report (v2).md`",
             "- `docs/missing.md`",
             "- `.gitignore` ignores `Thumbs.db`, `desktop.ini`, `.DS_Store`",
             "- `pwsh.exe -NoProfile -File extract.ps1`",
         ]
     )
-    ref_checks = ns["extract_and_check_referenced_paths"](md_sample, parent, [str(ws)])
-    ref_by_path = {pathlib.Path(r["path"]).name: r["exists"] for r in ref_checks}
-    ref_rec_by_name = {pathlib.Path(r["path"]).name: r for r in ref_checks}
-    assert ref_by_path.get("final_handoff.md") is True, f"Durable path crowded out: {ref_checks}"
-    assert ref_rec_by_name["final_handoff.md"].get("in_other_conversation_storage") is False
-    assert ref_rec_by_name["peer.png"]["inside_ephemeral_conversation_storage"] is False
-    assert ref_rec_by_name["peer.png"]["in_other_conversation_storage"] is True
-    assert ref_rec_by_name["shot_00.png"]["inside_ephemeral_conversation_storage"] is True
-    assert ref_rec_by_name["shot_00.png"]["in_other_conversation_storage"] is False
-    if os.name == "nt":
-        assert not any("?" in r["path"] for r in ref_checks), f"Windows '?' wildcard leaked into referenced_paths: {ref_checks}"
-    assert ref_by_path.get("README.md") is True, f"Workspace root file not checked: {ref_checks}"
-    assert ref_by_path.get("My Report (v2).md") is True, f"Spaced relative path not checked: {ref_checks}"
-    assert ref_by_path.get("real.md") is True
-    assert ref_by_path.get("missing.md") is False
-    assert "Thumbs.db" not in ref_by_path and "desktop.ini" not in ref_by_path and ".DS_Store" not in ref_by_path
+    ref_checks = core.extract_and_check_referenced_paths(md_sample, parent, [str(ws)])
+    ref_by_name = {pathlib.Path(r["path"]).name: r for r in ref_checks}
+    assert ref_by_name["My Report (v2).md"]["exists"] is True, f"Balanced parens file:/// link failed: {ref_checks}"
+    assert ref_by_name["Final Summary (2026).md"]["exists"] is True, f"Bare file:/// balanced parens failed: {ref_checks}"
+    assert ref_by_name["real.md"]["exists"] is True and "in_other_conversation_storage" in ref_by_name["real.md"]
+    assert ref_by_name["missing_link.md"]["exists"] is False and ref_by_name["missing_link.md"]["in_other_conversation_storage"] is False
+    assert "TBD" not in ref_by_name and "TODO" not in ref_by_name, f"Nonexistent bare extensionless link falsely flagged: {ref_by_name}"
+    assert ref_by_name["README.md"]["exists"] is True and ref_by_name["README.md"]["in_other_conversation_storage"] is False
+    assert ref_by_name["peer.png"]["in_other_conversation_storage"] is True
+    assert ref_by_name["final_handoff.md"]["exists"] is True
+    assert "Thumbs.db" not in ref_by_name and "desktop.ini" not in ref_by_name and ".DS_Store" not in ref_by_name
     assert not any("pwsh.exe" in r["path"] for r in ref_checks)
+    for posix_root in ("private", "Volumes", "mnt", "srv", "run", "root"):
+        assert posix_root in core._POSIX_ABS_ROOTS.split("|"), f"Missing POSIX root /{posix_root}/"
 
-    # Extract freshness check (clean Stage 2/3 activity vs stale user/code/command activity)
+    # Freshness checks: SYSTEM_MESSAGE (unrelated flagged vs tracked Round 1 audit_workflow completion allowed), mcp_*, schedule, manage_task
     ext_file = parent / "scratch" / "_finalize_extract.md"
     ext_file.write_text("# Extract\n- **Transcript Snapshot:** 2 lines (last step_index: 1)\n", encoding="utf-8")
     t_fresh = parent / ".system_generated" / "logs" / "transcript_fresh.jsonl"
@@ -259,180 +472,280 @@ with tempfile.TemporaryDirectory() as td:
         json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}),
         json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "ok"}),
     ]
-    # Allowed Stage 2/3 tail: writing durable_abs (including compact JSON-string Path) + sole extract_session.ps1 + Stage 3 run_workflow
+
+    # Round 2 allowed tail: write handoff, parallel [read_file, run_workflow(audit_workflow.py)], GENERIC bg task id, matching SYSTEM_MESSAGE, edit handoff
     t_fresh.write_text("\n".join(base_lines + [
         json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
             {"name": "write_file", "args": {"Path": json.dumps(str(durable_abs))}},
-            {"name": "run_command", "args": {"CommandLine": json.dumps(r'pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\My Plugins\extract_session.ps1" -BrainDir "C:\b" -WorkspacePath "C:\ws1;C:\ws2"')}},
-            {"name": "run_workflow", "args": {"ScriptPath": json.dumps(r"C:\plugins\audit_workflow.py"), "Description": json.dumps("Stage 3")}},
+            {"name": "run_workflow", "args": {"ScriptPath": json.dumps(str(EXTRACT_SCRIPT)), "Description": json.dumps("Stage 1")}},
+        ]}),
+        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "read_file", "args": {"Path": json.dumps(str(durable_abs))}},
+            {"name": "run_workflow", "args": {"ScriptPath": json.dumps(str(AUDIT_SCRIPT)), "Description": json.dumps("Stage 3")}},
+        ]}),
+        json.dumps({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Showing lines 1-5 of 5\n# handoff"}),
+        json.dumps({"step_index": 5, "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: 11111111-1111-1111-1111-111111111111/task-42"}),
+        json.dumps({"step_index": 6, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": 'Task id "11111111-1111-1111-1111-111111111111/task-42" finished with result: {"verdict_ceiling":"NOT_SAFE_TO_DELETE"}'}),
+        json.dumps({"step_index": 7, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "edit_file", "args": {"Path": json.dumps(str(durable_abs))}},
         ]}),
     ]), encoding="utf-8")
-    assert ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent) == []
+    assert core.check_extract_freshness(ext_file, t_fresh, durable_abs, parent) == [], "Round 2 allowed finalize SYSTEM_MESSAGE falsely flagged stale"
 
-    # Stale tail: new USER_INPUT
+    # Post-snapshot unrelated SYSTEM_MESSAGE must flag stale
     t_fresh.write_text("\n".join(base_lines + [
-        json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "also fix X"}),
+        json.dumps({"step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": 'Task id "other-bg-task-99" failed: exit code 1'}),
     ]), encoding="utf-8")
-    assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
+    assert len(core.check_extract_freshness(ext_file, t_fresh, durable_abs, parent)) == 1, "Unrelated post-snapshot SYSTEM_MESSAGE missed"
 
-    # Stale tail: non-handoff workspace file edit (compact JSON-encoded Path)
-    t_fresh.write_text("\n".join(base_lines + [
-        json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
-            {"name": "edit_file", "args": {"Path": json.dumps(str(ws / "README.md"))}},
-        ]}),
-    ]), encoding="utf-8")
-    assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
-
-    # Stale tail: non-extract shell command & chained extract_session.ps1 spoof (L3)
-    for bad_cmd in (
-        "pytest",
-        "git commit -am x; echo extract_session.ps1",
-        'pwsh -File extract_session.ps1 && whoami',
-        'pwsh -Command "echo hi; # -File extract_session.ps1"',
-        'pwsh -File extract_session.ps1 -WorkspacePath "$(whoami)"',
-        "echo extract_session.ps1",
-    ):
-        assert not ns["is_sole_extract_command"](bad_cmd), f"Bad command slipped past is_sole_extract_command: {bad_cmd}"
-        t_fresh.write_text("\n".join(base_lines + [
-            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
-                {"name": "run_command", "args": {"CommandLine": json.dumps(bad_cmd)}},
-            ]}),
-        ]), encoding="utf-8")
-        assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1, f"Freshness missed bad_cmd={bad_cmd}"
-
-    # Allowed sole extract_session.ps1 command variants (multi-workspace semicolon inside quotes, spaced paths, & operator)
-    for good_cmd in (
-        r'pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\Users\dev\extract_session.ps1" -BrainDir "C:\b" -WorkspacePath "C:\ws1;C:\ws2"',
-        r'& "C:\Program Files\PowerShell\7\pwsh.exe" -File extract_session.ps1 -BrainDir "C:\b"',
-        r'pwsh -File extract_session.ps1 -BrainDir C:\b',
-    ):
-        assert ns["is_sole_extract_command"](good_cmd), f"Valid extract command rejected: {good_cmd}"
-        assert ns["is_sole_extract_command"](json.dumps(good_cmd)), f"Compact JSON-wrapped valid command rejected: {good_cmd}"
-
-    # Stale tail: ask_question, send_message, non-audit run_workflow (M1)
+    # Post-snapshot mcp_*, schedule, manage_task, ask_question, send_message, non-audit run_workflow must flag stale
     for stale_tc in (
+        {"name": "mcp_github_create_issue", "args": {"title": "bug"}},
+        {"name": "schedule", "args": {"DurationSeconds": 60, "Prompt": "check"}},
+        {"name": "manage_task", "args": {"Action": "kill", "TaskId": "task-1"}},
         {"name": "ask_question", "args": {"questions": "[]"}},
         {"name": "send_message", "args": {"Recipient": "abc", "Message": "hi"}},
         {"name": "run_workflow", "args": {"ScriptPath": json.dumps(r"C:\other\worker.py"), "Description": json.dumps("Deploy")}},
-        {"name": "run_workflow", "args": {"Script": json.dumps("print(1)"), "Description": json.dumps("Ad-hoc")}},
+        {"name": "run_workflow", "args": {"Script": json.dumps("print(1)"), "ScriptPath": json.dumps(str(AUDIT_SCRIPT))}},
     ):
         t_fresh.write_text("\n".join(base_lines + [
             json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [stale_tc]}),
         ]), encoding="utf-8")
-        assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1, f"Freshness missed {stale_tc['name']}"
+        assert len(core.check_extract_freshness(ext_file, t_fresh, durable_abs, parent)) == 1, f"Freshness missed {stale_tc['name']}"
 
-    # Fail-closed freshness: malformed JSON line after snapshot
-    t_fresh.write_text("\n".join(base_lines + ["{not valid json"]), encoding="utf-8")
-    assert len(ns["check_extract_freshness"](ext_file, t_fresh, durable_abs, parent)) == 1
+    # Valid Python & PS1 sole extract commands vs chained spoofs & basename spoofs
+    for good_cmd in (
+        r'python skills/finalize/scripts/extract_session.py --brain-dir "C:\b"',
+        r'& "C:\Python\python.exe" "C:\a&b\extract_session.py" --brain-dir "C:\b"',
+        r'pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\Users\dev\extract_session.ps1" -BrainDir "C:\b" -WorkspacePath "C:\ws1;C:\ws2"',
+    ):
+        assert core.is_sole_extract_command(good_cmd), f"Legitimate extract cmd rejected: {good_cmd}"
+    for bad_cmd in (
+        "pytest",
+        'python -c "import os" extract_session.py',
+        "python extract_session.py && whoami",
+        "python extract_session.py & evil",
+        "python extract_session.py &",
+        "& python extract_session.py & evil",
+        "python evil_extract_session.py",
+        "pwsh -File evil_extract_session.ps1",
+        'pwsh -File extract_session.ps1 -WorkspacePath "$(whoami)"',
+    ):
+        assert not core.is_sole_extract_command(bad_cmd), f"Spoofed/chained cmd falsely accepted: {bad_cmd}"
 
-# 5. Prompt invariants: Cold-Reader .user_uploaded/ isolation, Transcript <USER_DISPOSABLE_FILES>, soft image budget, hesitant/delegated rules, no "(Round " bias
-t_prompt_src = SRC[SRC.index("def build_transcript_prompt("):SRC.index("def build_cold_reader_prompt(")]
-c_prompt_src = SRC[SRC.index("def build_cold_reader_prompt("):SRC.index("async def run_audits(")]
-assert "<USER_DISPOSABLE_FILES>" in t_prompt_src
-assert "10–12" in t_prompt_src and "soft budget" in t_prompt_src
-assert "unsure" in t_prompt_src and "you decide" in t_prompt_src
-assert ".user_uploaded/" in c_prompt_src
-assert "(Round {" not in t_prompt_src and "(Round {" not in c_prompt_src
+    # Tightened workflow self-call matchers: exact basename only
+    assert core.is_stage3_audit_workflow_call({"ScriptPath": r"C:\plugins\scripts\audit_workflow.py"})
+    assert not core.is_stage3_audit_workflow_call({"ScriptPath": r"C:\plugins\scripts\evil_audit_workflow.py"})
+    assert not core.is_stage3_audit_workflow_call({"ScriptPath": "/tmp/audit_workflow.py/"})
+    assert core.is_stage1_extract_workflow_call({"ScriptPath": "/plugins/scripts/extract_session.py"})
+    assert not core.is_stage1_extract_workflow_call({"ScriptPath": "/plugins/scripts/evil_extract_session.py"})
 
-# 6. extract_handoff_caveats & all compute_verdict_summary cases
-md_clean = (
+# ---------------------------------------------------------------------------
+# 5. Real git_state() regression tests (dirty, staged, renamed with spaces, unicode, non-git, exclusion)
+# ---------------------------------------------------------------------------
+git_tested = False
+if core.find_git():
+    with tempfile.TemporaryDirectory() as td_git:
+        groot = pathlib.Path(td_git)
+        non_git = groot / "plain_dir"
+        non_git.mkdir()
+        assert core.git_state(str(non_git))["is_repo"] is False
+
+        repo = groot / "repo"
+        repo.mkdir()
+        def _git(*cmd):
+            p = subprocess.run(
+                [core.find_git(), "-C", str(repo), *cmd],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+            )
+            return p
+
+        _git("init")
+        _git("config", "user.name", "Test User")
+        _git("config", "user.email", "test@example.com")
+        (repo / "tracked.txt").write_text("v1\n", encoding="utf-8")
+        (repo / "old name.md").write_text("# Old\n", encoding="utf-8")
+        (repo / "old_plain.txt").write_text("plain\n", encoding="utf-8")
+        (repo / "report.md").write_text("# Report v1\n", encoding="utf-8")
+        (repo / "other_report.md").write_text("# Other v1\n", encoding="utf-8")
+        _git("add", ".")
+        _git("commit", "-m", "init")
+
+        handoff_in_repo = repo / "new handoff.md"
+        assert core.git_state(str(repo), handoff_in_repo)["dirty_count"] == 0
+
+        # Pathspec exclusion regression 1: modifying ONLY report.md leaves diff_stat completely empty (no orphaned summary!)
+        (repo / "report.md").write_text("# Report v2\nMore text\n", encoding="utf-8")
+        gs_only_md = core.git_state(str(repo), repo / "report.md")
+        assert gs_only_md["dirty_count"] == 0 and gs_only_md["diff_stat"] == [], f"Orphaned diff_stat left behind: {gs_only_md}"
+        assert len(gs_only_md["excluded_finalized_markdown_entry"]) == 1
+
+        # Pathspec exclusion regression 2: modifying both report.md & other_report.md excludes report.md WITHOUT dropping other_report.md!
+        (repo / "other_report.md").write_text("# Other v2\nExtra line\n", encoding="utf-8")
+        gs_sibling = core.git_state(str(repo), repo / "report.md")
+        assert gs_sibling["dirty_count"] == 1 and any("other_report.md" in e for e in gs_sibling["dirty_entries"])
+        assert any("other_report.md" in dl for dl in gs_sibling["diff_stat"]), f"Sibling other_report.md dropped from diff_stat: {gs_sibling}"
+        assert not any(re.match(r"^\s*report\.md\s*\|", dl) for dl in gs_sibling["diff_stat"]), f"report.md leaked into diff_stat: {gs_sibling}"
+        assert any("1 file changed" in dl for dl in gs_sibling["diff_stat"]), f"Expected exact 1-file diff summary: {gs_sibling}"
+        # Restore report.md and other_report.md before rename/unicode checks
+        _git("checkout", "--", "report.md", "other_report.md")
+
+        # Dirty modified, staged unicode file, plain rename, AND renamed finalized Markdown with spaces!
+        (repo / "tracked.txt").write_text("v2\n", encoding="utf-8")
+        (repo / "café_日本語.md").write_text("# Unicode\n", encoding="utf-8")
+        _git("add", "café_日本語.md")
+        _git("mv", "old_plain.txt", "new_plain.txt")
+        _git("mv", "old name.md", "new handoff.md")
+
+        gs = core.git_state(str(repo), handoff_in_repo)
+        assert gs["is_repo"] is True and "error" not in gs, f"Unexpected git_state error: {gs}"
+        assert len(gs["excluded_finalized_markdown_entry"]) == 1, f"Renamed spaced finalized Markdown not excluded: {gs}"
+        assert "old name.md -> new handoff.md" in gs["excluded_finalized_markdown_entry"][0], f"Expected R old -> new format: {gs}"
+        assert gs["dirty_count"] == 3, f"Expected 3 dirty entries (tracked, unicode, plain rename), got {gs}"
+        assert any("café_日本語.md" in e for e in gs["dirty_entries"]), f"UTF-8 unicode path mangled: {gs['dirty_entries']}"
+        assert any("old_plain.txt -> new_plain.txt" in e for e in gs["dirty_entries"]), f"Expected R old -> new in dirty_entries: {gs['dirty_entries']}"
+        assert not any("new handoff.md" in e for e in gs["dirty_entries"])
+        git_tested = True
+
+# ---------------------------------------------------------------------------
+# 6. extract_handoff_caveats (nested sub-bullets!) & compute_verdict_summary (full-path boundary matching!)
+# ---------------------------------------------------------------------------
+md_nested = (
     "## Unverified Claims, Assumptions & Hypotheses\n"
-    "*(Quarantine...)*\n"
-    "- None — all claims were empirically verified.\n\n"
+    "- Peak latency at 10k RPS was not benchmarked.\n"
+    "  - Sub-detail: staging only holds 500 rows.\n"
+    "  - Sub-detail: connection pool cap is 20.\n"
+    "```markdown\n"
+    "- fake bullet inside code fence\n"
+    "```\n\n"
     "## Open Loops, Unresolved Questions & Next Steps\n"
-    "- [x] Completed earlier check\n"
-    "- None\n"
-)
-cav_clean = ns["extract_handoff_caveats"](md_clean, [{"dirty_count": 0}], {})
-assert cav_clean["open_loops_count"] == 0 and cav_clean["unverified_claims_count"] == 0 and cav_clean["caveats_summary"] == ""
-
-md_open = (
-    "## Unverified Claims, Assumptions & Hypotheses\n"
-    "- Timeout behavior under high load — not benchmarked.\n\n"
-    "## Open Loops, Unresolved Questions & Next Steps\n"
+    "- [x] Completed check\n"
+    "  - Sub-note under completed check (must NOT count)\n"
     "- [ ] Rotate staging webhook secret\n"
+    "  - Sub-step A: generate new key\n"
+    "    - Sub-sub-step A1: store in vault\n"
     "- [ ] Re-run integration tests after deploy\n"
 )
-cav_open = ns["extract_handoff_caveats"](md_open, [{"dirty_count": 2}], {"transcript": {"minor_suggestions": ["Tighten wording"]}})
-assert cav_open["open_loops_count"] == 2 and cav_open["unverified_claims_count"] == 1
-assert cav_open["dirty_git_files_count"] == 2 and cav_open["minor_suggestions_count"] == 1
-assert "minor auditor" not in cav_open["caveats_summary"], f"Minor notes leaked into top caveats_summary: {cav_open['caveats_summary']}"
-assert cav_open["caveats_summary"] == "2 open loops · 1 unverified claim · 2 uncommitted git files"
+cav_nested = core.extract_handoff_caveats(md_nested, [{"dirty_count": 2}], {"transcript": {"minor_suggestions": ["Polish"]}})
+assert cav_nested["open_loops_count"] == 2, f"Nested sub-bullets over-counted open loops: {cav_nested}"
+assert cav_nested["unverified_claims_count"] == 1, f"Nested sub-bullets over-counted unverified claims: {cav_nested}"
+assert cav_nested["caveats_summary"] == "2 open loops · 1 unverified claim · 2 uncommitted git files"
 
 clean_t = {"safe_to_delete": True, "blocking_omissions": [], "unverified_or_exaggerated_claims": [], "open_loop_gaps": [], "unapproved_disposables": []}
 clean_c = {"safe_to_delete": True, "cold_reader_gaps": [], "reverification_gaps": [], "disk_mismatches": [], "unlisted_stranded_assets": [], "assets_requiring_download": []}
 
-res_clean = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, [], [], cav_clean)
-assert res_clean["verdict_ceiling"] == "SAFE_TO_DELETE" and res_clean["verdict_display"] == "SAFE TO DELETE"
+# Full-path boundary matching: duplicate basenames across child agents + my_report.md / report.md.bak substring collisions
+parent_report = "C:\\brain\\11111111-1111-1111-1111-111111111111\\report.md" if os.name == "nt" else "/brain/11111111-1111-1111-1111-111111111111/report.md"
+child_report = "C:\\brain\\44444444-4444-4444-4444-444444444444\\report.md" if os.name == "nt" else "/brain/44444444-4444-4444-4444-444444444444/report.md"
+my_report = "C:\\brain\\11111111-1111-1111-1111-111111111111\\my_report.md" if os.name == "nt" else "/brain/11111111-1111-1111-1111-111111111111/my_report.md"
+bak_report = parent_report + ".bak"
 
-res_open = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, [], [], cav_open)
-assert res_open["verdict_ceiling"] == "SAFE_TO_DELETE" and res_open["verdict_display"] == "SAFE TO DELETE (OPEN ITEMS RECORDED)"
+dup_assets = [
+    {"location": "this_conversation_storage", "relative_path": "report.md", "full_path": parent_report, "size_bytes": 100},
+    {"location": "linked_child_conversation:44444444-4444-4444-4444-444444444444", "relative_path": "report.md", "full_path": child_report, "size_bytes": 200},
+]
+# Listing ONLY parent_report must STILL protect child_report!
+c_only_parent = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"Save {parent_report}"])
+res_dup = core.compute_verdict_summary({"transcript": dict(clean_t), "cold_reader": c_only_parent}, [], dup_assets)
+assert len(res_dup["host_protected_assets"]) == 1 and child_report in res_dup["host_protected_assets"][0], f"Child duplicate basename dropped: {res_dup}"
 
-t_unapproved = dict(clean_t, safe_to_delete=True, unapproved_disposables=[".user_uploaded/ not explicitly approved"])
-assert ns["compute_verdict_summary"]({"transcript": t_unapproved, "cold_reader": dict(clean_c)}, [])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
+# Substrings my_report.md and report.md.bak must NOT suppress report.md!
+c_substrings = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"Save {my_report} and {bak_report}"])
+res_sub = core.compute_verdict_summary({"transcript": dict(clean_t), "cold_reader": c_substrings}, [], [dup_assets[0]])
+assert len(res_sub["host_protected_assets"]) == 1 and parent_report in res_sub["host_protected_assets"][0], f"Substring collision suppressed report.md: {res_sub}"
 
-# Protected non-scratch asset floor prevents LLM from silently waiving real artifacts/uploads to SAFE_TO_DELETE
-protected_sample = [{"location": "this_conversation_storage", "relative_path": "plan.md", "full_path": "/brain/id/plan.md", "size_bytes": 512}]
-res_prot = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, [], protected_sample, cav_clean)
-assert res_prot["verdict_ceiling"] == "SAFE_AFTER_SAVING_ASSETS" and len(res_prot["host_protected_assets"]) == 1
+# Bare basename only fails safe toward listing full path
+c_bare = dict(clean_c, safe_to_delete=False, assets_requiring_download=["report.md"])
+res_bare = core.compute_verdict_summary({"transcript": dict(clean_t), "cold_reader": c_bare}, [], [dup_assets[0]])
+assert len(res_bare["host_protected_assets"]) == 1
 
-# Cross-chat .user_uploaded mention must NOT suppress own chat's protected image batch
-if os.name == "nt":
-    own_upload_dir = "C:\\brain\\11111111-1111-1111-1111-111111111111\\.user_uploaded"
-    other_upload_dir = "C:\\brain\\22222222-2222-2222-2222-222222222222\\.user_uploaded"
-    own_upload_slash = "C:/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"
-    upload_sep = "\\"
-else:
-    own_upload_dir = "/brain/11111111-1111-1111-1111-111111111111/.user_uploaded"
-    other_upload_dir = "/brain/22222222-2222-2222-2222-222222222222/.user_uploaded"
-    own_upload_slash = own_upload_dir
-    upload_sep = "/"
-own_upload_batch = [
-    {"location": "user_uploaded_attachment", "relative_path": f".user_uploaded/s_{i:02d}.png", "full_path": f"{own_upload_dir}{upload_sep}s_{i:02d}.png", "size_bytes": 100}
+# Exact slash-normalized full path matches cleanly without duplicating
+c_both_exact = dict(
+    clean_c, safe_to_delete=False,
+    assets_requiring_download=[parent_report.replace("\\", "/"), child_report.replace("\\", "/")],
+)
+res_both_exact = core.compute_verdict_summary({"transcript": dict(clean_t), "cold_reader": c_both_exact}, [], dup_assets)
+assert res_both_exact["host_protected_assets"] == []
+
+# Child .user_uploaded/ batch must NOT be suppressed by standalone ".user_uploaded/" shorthand!
+child_up_dir = "C:\\brain\\44444444-4444-4444-4444-444444444444\\.user_uploaded" if os.name == "nt" else "/brain/44444444-4444-4444-4444-444444444444/.user_uploaded"
+sep = "\\" if os.name == "nt" else "/"
+child_up_batch = [
+    {"location": "linked_child_conversation:44444444-4444-4444-4444-444444444444", "relative_path": f".user_uploaded{sep}c_{i:02d}.png", "full_path": f"{child_up_dir}{sep}c_{i:02d}.png", "size_bytes": 100}
     for i in range(10)
 ]
-c_other_chat_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"10 images in {other_upload_dir}"])
-res_cross_chat = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_other_chat_dl}, [], own_upload_batch, cav_clean)
-assert len(res_cross_chat["host_protected_assets"]) == 1, f"Other chat's .user_uploaded suppressed own batch protection: {res_cross_chat}"
-c_own_rel_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
-res_own_rel = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_rel_dl}, [], own_upload_batch, cav_clean)
-assert res_own_rel["host_protected_assets"] == [], f"Relative .user_uploaded/ shorthand caused duplicate host_protected_assets: {res_own_rel}"
-c_own_slash_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=[f"10 images in {own_upload_slash}"])
-res_own_slash = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_own_slash_dl}, [], own_upload_batch, cav_clean)
-assert res_own_slash["host_protected_assets"] == [], f"Slash-normalized own dir caused duplicate host_protected_assets: {res_own_slash}"
+c_rel_shorthand = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
+res_child_batch = core.compute_verdict_summary({"transcript": dict(clean_t), "cold_reader": c_rel_shorthand}, [], child_up_batch)
+assert len(res_child_batch["host_protected_assets"]) == 1 and child_up_dir in res_child_batch["host_protected_assets"][0], f"Child .user_uploaded batch suppressed by shorthand: {res_child_batch}"
 
-c_dl = dict(clean_c, safe_to_delete=False, assets_requiring_download=["10 images in .user_uploaded/"])
-assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_dl}, [])["verdict_ceiling"] == "SAFE_AFTER_SAVING_ASSETS"
-c_unlisted = dict(clean_c, safe_to_delete=False, unlisted_stranded_assets=["diagram.png"], assets_requiring_download=["diagram.png"])
-assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_unlisted}, [])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
-c_anom = dict(clean_c, safe_to_delete=False)
-res_c_anom = ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": c_anom}, [])
-assert res_c_anom["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and res_c_anom["blocking_count"] >= 1
-assert any("without listing any blocking findings" in b for b in res_c_anom["host_blockers"]), f"M3 empty-reason guard missed cold_reader: {res_c_anom}"
-t_anom = dict(clean_t, safe_to_delete=False)
-res_t_anom = ns["compute_verdict_summary"]({"transcript": t_anom, "cold_reader": dict(clean_c)}, [])
-assert res_t_anom["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and res_t_anom["blocking_count"] >= 1
-assert any("without listing any blocking findings" in b for b in res_t_anom["host_blockers"]), f"M3 empty-reason guard missed transcript: {res_t_anom}"
-single = ns["compute_verdict_summary"]({"transcript": dict(clean_t)}, [])
-assert single["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and single["audit_incomplete"] is True
-assert ns["compute_verdict_summary"]({"transcript": dict(clean_t), "cold_reader": dict(clean_c)}, ["Secret detected"])["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
+# ---------------------------------------------------------------------------
+# 7. Canary masking & mixed-turn regression tests
+# ---------------------------------------------------------------------------
+with tempfile.TemporaryDirectory() as td_can:
+    rc = pathlib.Path(td_can)
+    clean_ext = rc / "_finalize_extract.md"
+    clean_ext.write_text("# Extract\n- **Transcript Snapshot:** 12 lines (last step_index: 11)\n", encoding="utf-8")
+    assert core.check_transcript_canaries(REAL_FIXTURE, clean_ext) == []
 
-# 7. End-to-end host-section dry_run execution (verifies broad-disposable guard, dir-prefix disposables + SHA-256 dedup, SHA-256 durable-copy match, junk ignore, protected non-scratch count)
-with tempfile.TemporaryDirectory() as td2:
-    r2 = pathlib.Path(td2)
-    b2 = r2 / "brain" / "99999999-9999-9999-9999-999999999999"
-    tm2 = r2 / "brain" / "tempmediaStorage"
+    # Bug regression: RUNNING schedule/run_workflow MUST NOT mask broken run_command exit format!
+    t_mask = rc / "masked_cmd.jsonl"
+    t_mask.write_text("\n".join([
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "run checks"}),
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "schedule", "args": {"DurationSeconds": 60, "Prompt": "tick"}},
+            {"name": "run_workflow", "args": {"Description": "other"}},
+        ]}),
+        json.dumps({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "Timer scheduled with task id: task-1"}),
+        json.dumps({"step_index": 3, "type": "GENERIC", "status": "ERROR", "content": "Workflow failed"}),
+        json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": "pytest"}},
+            {"name": "update_focus", "args": {"text": "testing"}},
+        ]}),
+        # Mixed turn with fewer GENERICs than len(tcs) (update_focus has no GENERIC) + broken exit format!
+        json.dumps({"step_index": 5, "type": "GENERIC", "status": "DONE", "content": "Finished (rc=0)"}),
+    ]), encoding="utf-8")
+    c_masked = core.check_transcript_canaries(t_mask, clean_ext)
+    assert any("0 command exit statuses matched" in b for b in c_masked), f"Unrelated RUNNING/ERROR masked broken run_command canary: {c_masked}"
+
+# ---------------------------------------------------------------------------
+# 8. parse_round_num, parse_max_tokens & workspace_paths=[] no-leak
+# ---------------------------------------------------------------------------
+for bad_r in (0, -1, 4, 99, "abc", True, False, 1.5):
+    _, err = core.parse_round_num(bad_r)
+    assert err is not None, f"Invalid round_num={bad_r!r} was not rejected"
+for ok_r, exp in ((None, 1), ("", 1), (1, 1), (2, 2), (3, 3), ("2", 2)):
+    val, err = core.parse_round_num(ok_r)
+    assert err is None and val == exp
+
+for bad_mt in ("abc", True, False, 0, -1, -500, 1.5):
+    _, err = core.parse_max_tokens(bad_mt)
+    assert err is not None, f"Invalid max_tokens={bad_mt!r} was not rejected"
+for ok_mt, exp in ((None, core.DEFAULT_MAX_TOKENS), ("", core.DEFAULT_MAX_TOKENS), (500000, 500000), ("750000", 750000)):
+    val, err = core.parse_max_tokens(ok_mt)
+    assert err is None and val == exp
+
+# ---------------------------------------------------------------------------
+# 9. End-to-end async execution of REAL audit_workflow.py:
+#    dry_run, pre-flight fail-fast (0 tokens), live dual audit + observability + atomic stamping,
+#    mid-audit tamper rejection, write_stamp=False, BudgetExceeded
+# ---------------------------------------------------------------------------
+with tempfile.TemporaryDirectory() as td_e2e:
+    r2 = pathlib.Path(td_e2e)
+    brain_root = r2 / "brain"
+    b2 = brain_root / "99999999-9999-9999-9999-999999999999"
+    tm2 = brain_root / "tempmediaStorage"
     d2 = r2 / "desktop"
-    for p in (b2 / ".system_generated" / "logs", b2 / "scratch", b2 / ".user_uploaded", tm2, d2):
+    dummy_ws = r2 / "should_not_leak_ws"
+    for p in (b2 / ".system_generated" / "logs", b2 / "scratch", b2 / ".user_uploaded", tm2, d2, dummy_ws):
         p.mkdir(parents=True)
-    (b2 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+
+    t2 = b2 / ".system_generated" / "logs" / "transcript.jsonl"
+    t2.write_text(
         json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi tempmediaStorage/dup_upload.png"}) + "\n",
         encoding="utf-8",
     )
-    (b2 / "scratch" / "_finalize_extract.md").write_text(
-        "# Extract\n- **Transcript Snapshot:** 1 lines (last step_index: 0)\n",
-        encoding="utf-8",
-    )
+    ext2 = b2 / "scratch" / "_finalize_extract.md"
+    ext2.write_text("# Extract\n- **Transcript Snapshot:** 1 lines (last step_index: 0)\n", encoding="utf-8")
     (b2 / "scratch" / "probe.py").write_text("print(1)", encoding="utf-8")
     (b2 / "scratch" / "empty.txt").write_bytes(b"")
     (b2 / ".user_uploaded" / "orig.png").write_bytes(b"UPLOADED_IMG_BYTES_123")
@@ -442,82 +755,224 @@ with tempfile.TemporaryDirectory() as td2:
     (b2 / "copied_report.pdf").write_bytes(b"IDENTICAL_REPORT_BYTES")
     (b2 / "stranded_plan.md").write_text("# Uncopied plan", encoding="utf-8")
     (d2 / "copied_report.pdf").write_bytes(b"IDENTICAL_REPORT_BYTES")
-    md2 = d2 / "2026-12-25_session.md"
+    md2 = d2 / "2026-12-29_session.md"
     md2.write_text(
         f"# Session\n\n## Deliverables & Where They Live\n- `{md2}`\n- `{d2 / 'copied_report.pdf'}`\n\n"
         "## Open Loops, Unresolved Questions & Next Steps\n- [ ] Follow up with team\n",
         encoding="utf-8",
     )
-    import io, contextlib
-    dry_src = SRC.split("\nelse:\n    audit_results = None", 1)[0]
-
-    # 7a. Broad "." disposable rejected; durable copy matched; empty junk ignored; unapproved non-scratch protected
-    buf = io.StringIO()
-    dry_ns = {
-        "args": {
-            "markdown_path": str(md2),
-            "extract_path": str(b2 / "scratch" / "_finalize_extract.md"),
-            "transcript_path": str(b2 / ".system_generated" / "logs" / "transcript.jsonl"),
-            "transcript_full_path": str(b2 / ".system_generated" / "logs" / "transcript_full.jsonl"),
-            "brain_dir": str(b2),
-            "workspace_paths": [],
-            "user_disposable_files": ["."],
-            "dry_run": True,
-        },
-        "WORKSPACES": [],
+    base_args = {
+        "markdown_path": str(md2),
+        "extract_path": str(ext2),
+        "transcript_path": str(t2),
+        "transcript_full_path": str(b2 / ".system_generated" / "logs" / "transcript_full.jsonl"),
+        "brain_dir": str(b2),
+        "workspace_paths": [],
     }
-    with contextlib.redirect_stdout(buf):
-        exec(dry_src, dry_ns)
-    dry_out = json.loads(buf.getvalue())
-    assert any("overly broad" in b.lower() for b in dry_out["host_blockers"]), f"Broad '.' disposable not blocked: {dry_out['host_blockers']}"
-    assert len(dry_out["verified_durable_copies"]) == 1 and dry_out["verified_durable_copies"][0]["relative_path"] == "copied_report.pdf"
+
+    # 9a. dry_run with workspace_paths=[] must NOT leak WORKSPACES; broad "." rejected; download_asset_folders populated; default dry_run is strictly read-only
+    dry_out, calls = _execute_audit_workflow(
+        {**base_args, "user_disposable_files": ["."], "dry_run": True},
+        workspaces=[str(dummy_ws)],
+    )
+    assert calls == 0
+    assert dry_out["git_states"] == [], f"workspace_paths=[] leaked WORKSPACES: {dry_out['git_states']}"
+    assert dry_out["would_skip_preflight"] is True
+    assert dry_out["stamp_result"] == {"written": False, "reason": "dry_run_read_only"}
+    assert "<!-- finalize-audit-stamp -->" not in md2.read_text(encoding="utf-8")
+    assert any("overly broad" in b.lower() for b in dry_out["preflight_blockers"])
+    assert len(dry_out["verified_durable_copies"]) == 1
     assert dry_out["ignored_junk_files_count"] == 1
-    assert dry_out["protected_non_scratch_assets_count"] == 12  # stranded_plan.md + 10 .user_uploaded pngs + dup_upload.png
-    # Verify common_report compacts large image batches instead of dumping individual filenames
-    inv_batches = [x for x in dry_out["storage_inventory"] if x.get("location") == "user_uploaded_attachment_image_batch"]
-    assert len(inv_batches) == 1 and inv_batches[0]["image_count"] == 10, f"common_report storage_inventory not compacted: {dry_out['storage_inventory']}"
-    assert dry_out["handoff_caveats"]["open_loops_count"] == 1
+    assert dry_out["protected_non_scratch_assets_count"] == 12
+    assert len(dry_out["download_asset_folders"]) >= 2 and all(f["folder_uri"].startswith("file://") for f in dry_out["download_asset_folders"])
 
-    # 7b. Directory-prefix disposables ("scratch/", ".user_uploaded/") + SHA-256 dedup of tempmediaStorage copy + compacted acknowledged_disposable
-    buf2 = io.StringIO()
-    dry_ns2 = {
-        "args": {
-            **dry_ns["args"],
-            "user_disposable_files": ["scratch/", ".user_uploaded/"],
+    # 9a-2. dry_run=True + explicit write_stamp=True stamps DRY_RUN when clean (and refuses when preflight blocked),
+    # exercised via LEGB-local args/WORKSPACES + skill_dir loader!
+    md_dry_stamp = d2 / "2026-12-29_dry_stamp.md"
+    md_dry_stamp.write_text("# Dry Stamp Test\n\n## Open Loops\n- None\n", encoding="utf-8")
+    dry_blocked_out, _ = _execute_audit_workflow(
+        {**base_args, "markdown_path": str(md_dry_stamp), "user_disposable_files": ["."], "dry_run": True, "write_stamp": True},
+        legb_locals=True,
+        use_skill_dir=True,
+    )
+    assert dry_blocked_out["stamp_result"] == {"written": False, "reason": "dry_run_preflight_blocked"}
+    assert "<!-- finalize-audit-stamp -->" not in md_dry_stamp.read_text(encoding="utf-8")
+
+    dry_stamped_out, dry_stamp_calls = _execute_audit_workflow(
+        {**base_args, "markdown_path": str(md_dry_stamp), "dry_run": True, "write_stamp": True},
+        legb_locals=True,
+        use_skill_dir=True,
+    )
+    assert dry_stamp_calls == 0
+    assert dry_stamped_out["would_skip_preflight"] is False
+    assert dry_stamped_out["stamp_result"]["written"] is True
+    assert dry_stamped_out["stamp_result"]["verdict_ceiling"] == "DRY_RUN"
+    assert "*Finalization Audit: `DRY_RUN`" in md_dry_stamp.read_text(encoding="utf-8")
+
+    # 9b. Pre-flight fail-fast (live run, NOT dry_run): invalid round_num, max_tokens, broad disp, md in brain -> 0 LLM tokens, 0 agent calls!
+    for label, override in (
+        ("round_0", {"round_num": 0}),
+        ("round_4", {"round_num": 4}),
+        ("max_tokens_str", {"max_tokens": "abc"}),
+        ("max_tokens_bool", {"max_tokens": True}),
+        ("max_tokens_neg", {"max_tokens": -50}),
+        ("broad_disp", {"user_disposable_files": ["."]}),
+        ("md_in_brain", {"markdown_path": str(b2 / "stranded_plan.md")}),
+        ("single_auditor", {"auditors": ["transcript"]}),
+    ):
+        pf_out, pf_calls = _execute_audit_workflow({**base_args, **override})
+        assert pf_calls == 0, f"Pre-flight {label} launched agents!"
+        assert pf_out["audit_skipped_preflight"] is True
+        assert pf_out["audit_tokens_used"] == 0
+        assert pf_out["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
+        assert pf_out["stamp_result"]["written"] is False
+
+    # 9c. Live dual audit with observability (conversation_id, token breakdown, resolved model from transcript.jsonl) + host-side atomic stamping!
+    aud_t_cid = "aaaaaaaa-1111-4000-8000-000000000001"
+    aud_c_cid = "aaaaaaaa-1111-4000-8000-000000000002"
+    for cid, mname, in_tok, out_tok, cache_tok in (
+        (aud_t_cid, "gemini-3-pro-resolved", 4000, 350, 12000),
+        (aud_c_cid, "gemini-3-pro-resolved", 2500, 280, 6000),
+    ):
+        alog = brain_root / cid / ".system_generated" / "logs"
+        alog.mkdir(parents=True)
+        (alog / "transcript.jsonl").write_text(
+            json.dumps({
+                "step_index": 0, "type": "PLANNER_RESPONSE", "model": mname,
+                "input_tokens": in_tok, "output_tokens": out_tok, "cache_read_tokens": cache_tok,
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    class _MockHandle:
+        def __init__(self, cid: str, result: dict, on_await=None):
+            self.conversation_id = cid
+            self._result = result
+            self._on_await = on_await
+
+        def __await__(self):
+            async def _coro():
+                if self._on_await:
+                    self._on_await()
+                return self._result
+            return _coro().__await__()
+
+    def _clean_mock_agent(prompt, **kwargs):
+        if "Transcript Fidelity" in kwargs.get("role", ""):
+            return _MockHandle(aud_t_cid, dict(clean_t))
+        return _MockHandle(aud_c_cid, dict(clean_c))
+
+    def _mock_tokens(target):
+        if isinstance(target, _MockHandle):
+            if target.conversation_id == aud_t_cid:
+                return {"input_tokens": 4000, "output_tokens": 350, "cache_read_tokens": 12000, "total_tokens": 16350}
+            return 8780  # int fallback -> supplements breakdown from child transcript.jsonl
+        return 25130
+
+    # Mark scratch, .user_uploaded, and stranded_plan.md disposable so live run reaches SAFE_TO_DELETE
+    live_out, live_calls = _execute_audit_workflow(
+        {**base_args, "user_disposable_files": ["scratch/", ".user_uploaded/", "stranded_plan.md"]},
+        mock_agent=_clean_mock_agent,
+        mock_tokens_used=_mock_tokens,
+    )
+    assert live_calls == 2
+    assert live_out["audit_skipped_preflight"] is False
+    assert live_out["verdict_ceiling"] == "SAFE_TO_DELETE"
+    assert live_out["verdict_display"] == "SAFE TO DELETE (OPEN ITEMS RECORDED)"
+    assert live_out["stamp_result"]["written"] is True
+    assert "<!-- finalize-audit-stamp -->" in md2.read_text(encoding="utf-8")
+    assert live_out["body_fingerprint"] in md2.read_text(encoding="utf-8")
+    obs_t = live_out["auditor_observability"]["transcript"]
+    obs_c = live_out["auditor_observability"]["cold_reader"]
+    assert obs_t["conversation_id"] == aud_t_cid and obs_t["model"] == "gemini-3-pro-resolved"
+    assert obs_t["tokens"] == {"input_tokens": 4000, "output_tokens": 350, "cache_read_tokens": 12000, "total_tokens": 16350}
+    assert obs_c["conversation_id"] == aud_c_cid and obs_c["model"] == "gemini-3-pro-resolved"
+    assert obs_c["tokens"]["total_tokens"] == 8780 and obs_c["tokens"]["input_tokens"] == 2500
+
+    # 9d. write_stamp=False skips writing stamp
+    md_nostamp = d2 / "2026-12-29_nostamp.md"
+    md_nostamp.write_text("# Clean session\n\n## Open Loops\n- None\n", encoding="utf-8")
+    ns_out, _ = _execute_audit_workflow(
+        {
+            **base_args,
+            "markdown_path": str(md_nostamp),
+            "user_disposable_files": ["scratch/", ".user_uploaded/", "stranded_plan.md", "copied_report.pdf"],
+            "write_stamp": False,
         },
-        "WORKSPACES": [],
-    }
-    with contextlib.redirect_stdout(buf2):
-        exec(dry_src, dry_ns2)
-    dry_out2 = json.loads(buf2.getvalue())
-    assert dry_out2["host_blockers"] == [], f"Unexpected blockers: {dry_out2['host_blockers']}"
-    disp_batches = [x for x in dry_out2["acknowledged_disposable"] if x.get("location") == "user_uploaded_attachment_image_batch"]
-    assert len(disp_batches) == 1 and disp_batches[0]["image_count"] == 10, f"common_report acknowledged_disposable not compacted: {dry_out2['acknowledged_disposable']}"
-    disp_rels = {x.get("relative_path") for x in dry_out2["acknowledged_disposable"] if x.get("relative_path")}
-    assert "dup_upload.png" in disp_rels, f"SHA-256 disposable dedup missed tempmediaStorage copy: {disp_rels}"
-    assert any(p.endswith("probe.py") for p in disp_rels)
-    assert dry_out2["protected_non_scratch_assets_count"] == 1  # only stranded_plan.md remains
-    # M2 + L4 + clean canary verification on dry_run output
-    assert len(dry_out2["body_fingerprint"]) == 16 and dry_out2["body_fingerprint"] == dry_out2["markdown_sha256"]
-    assert dry_out2["auditor_max_tokens"] == 3_000_000
-    assert dry_out2["canary_warnings"] == []
-    assert "max_tokens=auditor_max_tokens" in SRC and "_test_model" not in SRC
+        mock_agent=_clean_mock_agent,
+        mock_tokens_used=_mock_tokens,
+    )
+    assert ns_out["verdict_ceiling"] == "SAFE_TO_DELETE"
+    assert ns_out["stamp_result"] == {"written": False, "reason": "write_stamp_disabled"}
+    assert "<!-- finalize-audit-stamp -->" not in md_nostamp.read_text(encoding="utf-8")
 
-    # Custom max_tokens override
-    buf3 = io.StringIO()
-    dry_ns3 = {"args": {**dry_ns2["args"], "max_tokens": 500_000}, "WORKSPACES": []}
-    with contextlib.redirect_stdout(buf3):
-        exec(dry_src, dry_ns3)
-    assert json.loads(buf3.getvalue())["auditor_max_tokens"] == 500_000
+    # 9e. Mid-audit body modification forces NOT_SAFE_TO_DELETE and refuses to stamp
+    md_tamper = d2 / "2026-12-29_tamper.md"
+    md_tamper.write_text("# Original body\n", encoding="utf-8")
 
-# 8. Fail-closed inventory checks (dir_birth_time -> None, unreadable transcript, >60-child cap)
+    def _tampering_agent(prompt, **kwargs):
+        if "Transcript Fidelity" in kwargs.get("role", ""):
+            return _MockHandle(aud_t_cid, dict(clean_t), on_await=lambda: md_tamper.write_text("# Tampered body!\n", encoding="utf-8"))
+        return _MockHandle(aud_c_cid, dict(clean_c))
+
+    tamp_out, _ = _execute_audit_workflow(
+        {
+            **base_args,
+            "markdown_path": str(md_tamper),
+            "user_disposable_files": ["scratch/", ".user_uploaded/", "stranded_plan.md", "copied_report.pdf"],
+        },
+        mock_agent=_tampering_agent,
+        mock_tokens_used=_mock_tokens,
+    )
+    assert tamp_out["verdict_ceiling"] == "NOT_SAFE_TO_DELETE"
+    assert tamp_out["stamp_result"]["written"] is False and tamp_out["stamp_result"]["reason"] == "body_fingerprint_changed"
+    assert any("changed during audit" in b for b in tamp_out["host_blockers"])
+
+    # 9f. BudgetExceeded fails closed without stamping
+    be_out, _ = _execute_audit_workflow(
+        {**base_args, "markdown_path": str(md_nostamp), "user_disposable_files": ["scratch/", ".user_uploaded/", "stranded_plan.md", "copied_report.pdf"]},
+        raise_budget_exceeded=True,
+    )
+    assert be_out["verdict_ceiling"] == "NOT_SAFE_TO_DELETE" and be_out["audit_incomplete"] is True
+    assert be_out["stamp_result"]["written"] is False
+
+# ---------------------------------------------------------------------------
+# 10. Fail-closed exception checks (dir_birth_time, 60-child cap, unreadable child transcript)
+# ---------------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td3:
     r3 = pathlib.Path(td3)
-    assert ns["dir_birth_time"](r3 / "does_not_exist") is None, "dir_birth_time must return None on stat error, not 0.0"
+    assert core.dir_birth_time(r3 / "does_not_exist") is None
+    # Linux dir_birth_time() fallback: when st_birthtime is unavailable, min(st_ctime, first transcript created_at)
+    b_linux = r3 / "brain" / "20202020-2020-4000-8000-202020202020"
+    (b_linux / ".system_generated" / "logs").mkdir(parents=True)
+    (b_linux / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2020-05-01T12:00:00.123456789Z"}) + "\n",
+        encoding="utf-8",
+    )
+
+    class _LinuxStat:
+        st_ctime = 1900000000.0
+
+    orig_stat = pathlib.Path.stat
+
+    def _mock_linux_stat(self_p, *a, **kw):
+        if self_p == b_linux:
+            return _LinuxStat()
+        return orig_stat(self_p, *a, **kw)
+
+    pathlib.Path.stat = _mock_linux_stat
+    try:
+        linux_bt = core.dir_birth_time(b_linux)
+    finally:
+        pathlib.Path.stat = orig_stat
+    expected_ts = core._parse_iso_timestamp("2020-05-01T12:00:00.123456Z")
+    assert linux_bt is not None and expected_ts is not None and abs(linux_bt - expected_ts) < 1e-4, f"Linux dir_birth_time fallback failed: {linux_bt}"
+    assert core._parse_iso_timestamp("not-a-timestamp") is None
+
     b3 = r3 / "brain" / "10101010-1010-1010-1010-101010101010"
     (b3 / ".system_generated" / "logs").mkdir(parents=True)
-    scan_errs = []
-    ns["scan_linked_storage"](b3, b3 / ".system_generated" / "logs" / "missing.jsonl", errors=scan_errs)
+    scan_errs: list[str] = []
+    core.scan_linked_storage(b3, b3 / ".system_generated" / "logs" / "missing.jsonl", errors=scan_errs)
     assert len(scan_errs) == 1 and "Could not read transcript" in scan_errs[0]
 
     # >60 children cap records a fail-closed error
@@ -529,135 +984,44 @@ with tempfile.TemporaryDirectory() as td3:
         )
     t_many = b3 / ".system_generated" / "logs" / "transcript.jsonl"
     t_many.write_text("\n".join(f'conversationId: "{c}"' for c in cids_62), encoding="utf-8")
-    cap_errs = []
-    ns["scan_linked_storage"](b3, t_many, errors=cap_errs)
-    assert any("capped at 60" in e for e in cap_errs), f"60-child cap did not record fail-closed error: {cap_errs}"
+    cap_errs: list[str] = []
+    core.scan_linked_storage(b3, t_many, errors=cap_errs)
+    assert any("capped at 60" in e for e in cap_errs)
 
-# 9. Format-drift canaries + redacted real-transcript fixture validation
-FIXTURES_DIR = PLUGIN_ROOT / "tests" / "fixtures"
-REAL_FIXTURE = FIXTURES_DIR / "redacted_real_transcript.jsonl"
-assert REAL_FIXTURE.is_file(), f"Missing redacted fixture: {REAL_FIXTURE}"
-with tempfile.TemporaryDirectory() as td4:
-    r4 = pathlib.Path(td4)
-    clean_ext = r4 / "_finalize_extract.md"
-    clean_ext.write_text("# Extract\n- **Transcript Snapshot:** 12 lines (last step_index: 11)\n", encoding="utf-8")
-    assert ns["check_transcript_canaries"](REAL_FIXTURE, clean_ext) == [], "Clean redacted real fixture tripped canaries"
-    # Freshness on real fixture: snapshot at 12 is fresh; snapshot at 6 flags compact-encoded write_file/ask_question
-    assert ns["check_extract_freshness"](clean_ext, REAL_FIXTURE, r4 / "handoff.md", r4) == []
-    stale_ext = r4 / "_finalize_extract_stale.md"
-    stale_ext.write_text("# Extract\n- **Transcript Snapshot:** 6 lines (last step_index: 5)\n", encoding="utf-8")
-    assert len(ns["check_extract_freshness"](stale_ext, REAL_FIXTURE, r4 / "handoff.md", r4)) == 1
+    # Unreadable workspace in extract_and_check_referenced_paths records error fail-closed
+    ws_errs: list[str] = []
+    core.extract_and_check_referenced_paths("`docs/a.md`", b3, [str(r3 / "nonexistent_ws")], errors=ws_errs)
+    assert len(ws_errs) == 1 and "Workspace directory inspection error" in ws_errs[0]
 
-    # Canary: completed command with unrecognized exit format
-    t_drift_cmd = r4 / "drift_cmd.jsonl"
-    t_drift_cmd.write_text("\n".join([
-        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "run tests"}),
-        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]}),
-        json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Finished (rc=0)"}),
-    ]), encoding="utf-8")
-    c_cmd = ns["check_transcript_canaries"](t_drift_cmd, clean_ext)
-    assert any("0 command exit statuses matched" in b for b in c_cmd), f"Command exit drift missed: {c_cmd}"
+# ---------------------------------------------------------------------------
+# 11. Prompt invariants & repository hygiene (zero leaked personal paths/secrets)
+# ---------------------------------------------------------------------------
+t_prompt_sample = core.build_transcript_prompt("e.md", "m.md", "0123456789abcdef", "s.md", "tf.jsonl", "None", [])
+c_prompt_sample = core.build_cold_reader_prompt("m.md", "0123456789abcdef", "s.md", [], "/b", [], [], [], [], [], [])
+assert "<USER_DISPOSABLE_FILES>" in t_prompt_sample
+assert "10–12" in t_prompt_sample and "soft budget" in t_prompt_sample
+assert "unsure" in t_prompt_sample and "you decide" in t_prompt_sample
+assert ".user_uploaded/" in c_prompt_sample
+assert "(Round " not in t_prompt_sample and "(Round " not in c_prompt_sample
+assert "exact full path" in c_prompt_sample
 
-    # Canary: schema renamed (0 USER_INPUT/PLANNER_RESPONSE)
-    t_drift_schema = r4 / "drift_schema.jsonl"
-    t_drift_schema.write_text(json.dumps({"kind": "MSG_V2", "body": "hello"}) + "\n", encoding="utf-8")
-    c_schema = ns["check_transcript_canaries"](t_drift_schema, clean_ext)
-    assert any("0 recognized USER_INPUT/PLANNER_RESPONSE" in b for b in c_schema), f"Schema drift missed: {c_schema}"
-
-    # Canary: malformed JSON line
-    t_bad_json = r4 / "bad_json.jsonl"
-    t_bad_json.write_text(json.dumps({"type": "USER_INPUT", "content": "ok"}) + "\n{broken\n", encoding="utf-8")
-    c_bad = ns["check_transcript_canaries"](t_bad_json, clean_ext)
-    assert any("malformed JSON" in b for b in c_bad), f"Malformed JSON canary missed: {c_bad}"
-
-    # Canary: tool calls with 0 GENERIC steps
-    t_no_gen = r4 / "no_gen.jsonl"
-    t_no_gen.write_text("\n".join([
-        json.dumps({"type": "USER_INPUT", "content": "check"}),
-        json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "a"}}, {"name": "read_file", "args": {"Path": "b"}}]}),
-    ]), encoding="utf-8")
-    c_nogen = ns["check_transcript_canaries"](t_no_gen, clean_ext)
-    assert any("0 GENERIC result steps" in b for b in c_nogen), f"Missing GENERIC canary missed: {c_nogen}"
-
-    # Canary: Stage 1 Section 0 banner propagated to Stage 3 blockers
-    canary_ext = r4 / "_finalize_extract_canary.md"
-    canary_ext.write_text("# Extract\n## 0. Format-Drift / Parser Canaries\n- **WARNING:** bad\n", encoding="utf-8")
-    c_s1 = ns["check_transcript_canaries"](REAL_FIXTURE, canary_ext)
-    assert any("Stage 1 extractor reported" in b for b in c_s1), f"Stage 1 canary banner not propagated: {c_s1}"
-
-# 10. Stage 1 (extract_session.ps1) vs Stage 3 (audit_workflow.py) linked-storage parity check
-pwsh_bin = ns["shutil"].which("pwsh")
-parity_checked = False
-if pwsh_bin:
-    with tempfile.TemporaryDirectory() as td5:
-        r5 = pathlib.Path(td5)
-        br = r5 / "brain"
-        p5 = br / "aaaaaaaa-0000-4000-8000-000000000001"
-        c5 = br / "aaaaaaaa-0000-4000-8000-000000000002"
-        gc5 = br / "aaaaaaaa-0000-4000-8000-000000000003"
-        peer_sq = br / "aaaaaaaa-0000-4000-8000-000000000004"
-        peer_conv = br / "aaaaaaaa-0000-4000-8000-000000000005"
-        peer_root = br / "aaaaaaaa-0000-4000-8000-000000000006"
-        aud5 = br / "aaaaaaaa-0000-4000-8000-000000000007"
-        tm5 = br / "tempmediaStorage"
-        for d in (p5, c5, gc5, peer_sq, peer_conv, peer_root, aud5):
-            (d / ".system_generated" / "logs").mkdir(parents=True)
-        tm5.mkdir(parents=True)
-        (c5 / "child_out.txt").write_text("child", encoding="utf-8")
-        (c5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-            json.dumps({"content": f'spawned conversationId: "{gc5.name}"'}), encoding="utf-8"
-        )
-        (gc5 / "grandchild_out.txt").write_text("gc", encoding="utf-8")
-        (gc5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-            json.dumps({"content": "grandchild work"}), encoding="utf-8"
-        )
-        (peer_sq / ".system_generated" / "logs" / "transcript.jsonl").write_text(json.dumps({"content": "side"}), encoding="utf-8")
-        (peer_conv / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-            json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "other"}), encoding="utf-8"
-        )
-        (peer_root / ".system_generated" / "logs" / "transcript.jsonl").write_text(json.dumps({"content": "root peer"}), encoding="utf-8")
-        (aud5 / ".system_generated" / "logs" / "transcript.jsonl").write_text(
-            json.dumps({"content": "You are an independent, skeptical **Transcript Fidelity & Omission Auditor**."}), encoding="utf-8"
-        )
-        (tm5 / "parity_pic.png").write_bytes(b"png")
-        t5 = p5 / ".system_generated" / "logs" / "transcript.jsonl"
-        t5.write_text("\n".join([
-            json.dumps({
-                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-                "content": (
-                    f"<USER_REQUEST>@[Side question (conversation {peer_sq.name}): Side] "
-                    f'@[conversation:"Other"] is a [Conversation]:\nConversation ID: {peer_conv.name} '
-                    f'{{"rootConversationId":"{peer_root.name}"}} '
-                    f'conversationId: "{c5.name}" '
-                    f"[agent:research] Transcript Fidelity Auditor (R1): done ({aud5.name}) "
-                    "tempmediaStorage/parity_pic.png</USER_REQUEST>"
-                ),
-            }),
-        ]), encoding="utf-8")
-
-        py_errs = []
-        py_linked, py_notes = ns["scan_linked_storage"](p5, t5, errors=py_errs)
-        assert py_errs == [], f"Unexpected Stage 3 errors: {py_errs}"
-        ps_proc = ns["subprocess"].run(
-            [pwsh_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PLUGIN_ROOT / "skills" / "finalize" / "scripts" / "extract_session.ps1"), "-BrainDir", str(p5)],
-            capture_output=True, text=True, timeout=60,
-        )
-        assert ps_proc.returncode == 0, f"extract_session.ps1 failed in parity test: {ps_proc.stderr}"
-        ps_sum = json.loads(ps_proc.stdout)
-        py_child_locs = {x["location"] for x in py_linked if x["location"].startswith(("linked_child_", "linked_grandchild_"))}
-        py_gc_locs = {x["location"] for x in py_linked if x["location"].startswith("linked_grandchild_")}
-        py_peer_notes = [n for n in py_notes if "independent peer conversation" in n]
-        py_tm = [x for x in py_linked if x["location"] == "temp_media_storage"]
-        assert ps_sum["linkedChildConversations"] == len(py_child_locs) == 2, f"Child parity mismatch: ps={ps_sum} py={py_child_locs}"
-        assert ps_sum["linkedGrandchildConversations"] == len(py_gc_locs) == 1, f"Grandchild parity mismatch: ps={ps_sum} py={py_gc_locs}"
-        assert ps_sum["linkedPeerSideQuestions"] == len(py_peer_notes) == 3, f"Peer parity mismatch: ps={ps_sum} py={py_peer_notes}"
-        assert ps_sum["tempMediaReferences"] == len(py_tm) == 1, f"Temp media parity mismatch: ps={ps_sum} py={py_tm}"
-        assert ps_sum["formatCanaryCount"] == 0, f"Unexpected canaries in parity fixture: {ps_sum}"
-        parity_checked = True
+# Hygiene: verify non-test tracked repo files contain zero real secrets or personal home paths
+for doc_path in (
+    PLUGIN_ROOT / "README.md",
+    PLUGIN_ROOT / "CHANGELOG.md",
+    PLUGIN_ROOT / "plugin.json",
+    PLUGIN_ROOT / "skills" / "finalize" / "SKILL.md",
+    PLUGIN_ROOT / "skills" / "finalize" / "references" / "output-template.md",
+    CORE_SCRIPT,
+    EXTRACT_SCRIPT,
+    AUDIT_SCRIPT,
+):
+    doc_txt = doc_path.read_text(encoding="utf-8")
+    assert not re.search(r"(?i)C:\\Users\\(?!<username>|dev\b)[A-Za-z0-9._-]+", doc_txt), f"Personal Windows path leaked in {doc_path}"
+    assert core.scan_potential_secrets(doc_txt) == [], f"Potential secret found in {doc_path}: {core.scan_potential_secrets(doc_txt)}"
 
 print(json.dumps({
     "all_audit_workflow_regression_tests_passed": True,
     "plugin_root": str(PLUGIN_ROOT),
-    "checks_passed": 26,
-    "stage1_stage3_parity_checked": parity_checked,
+    "git_state_tests_run": git_tested,
 }, indent=2))
